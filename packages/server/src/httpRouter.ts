@@ -19,6 +19,7 @@ import {
 } from './remoteAccess.js';
 import { isCrossSiteRequest } from './httpOrigin.js';
 import { readServerVersion } from './serverVersion.js';
+import { parsePid } from './sessionLiveness.js';
 import { resolveLocalModel } from './localModel.js';
 import { GatewaySettingsValidationError, type GatewaySettings } from './gatewaySettings.js';
 
@@ -91,6 +92,12 @@ function normalizePayload(raw: Record<string, unknown>): HookEventPayload {
 
 export interface HttpRouterOptions {
   onEvent: (payload: HookEventPayload) => void;
+  /**
+   * Which process sent a hook (`X-Open-Alive-Pid` / `-Host`), so a session whose
+   * process dies without `SessionEnd` can be noticed. Awaited after the event is
+   * handled and before the reply, while the hook's shell is still alive.
+   */
+  noteHookProcess?: (sessionId: string, pid: number | undefined, host: string | undefined) => Promise<void>;
   getSnapshot: () => object;
   renameAgent: (sessionId: string, name: string | null) => boolean;
   removeAgent: (sessionId: string) => boolean;
@@ -416,6 +423,7 @@ function sendJson(res: ServerResponse, status: number, data: unknown, req?: Inco
 export function createHttpServer(options: HttpRouterOptions) {
   const {
     onEvent,
+    noteHookProcess,
     getSnapshot,
     renameAgent,
     removeAgent,
@@ -521,6 +529,18 @@ export function createHttpServer(options: HttpRouterOptions) {
         const raw = JSON.parse(body) as Record<string, unknown>;
         const payload = normalizePayload(raw);
         onEvent(payload);
+        if (noteHookProcess) {
+          const host = req.headers['x-open-alive-host'];
+          // Bounded so a slow `ps` can never hold a hook near its timeout.
+          await Promise.race([
+            noteHookProcess(
+              payload.session_id,
+              parsePid(req.headers['x-open-alive-pid']),
+              typeof host === 'string' && host.length <= 255 ? host : undefined,
+            ).catch(() => {}),
+            new Promise<void>((resolve) => setTimeout(resolve, 500).unref()),
+          ]);
+        }
         sendJson(res, 200, { ok: true }, req);
       } catch {
         sendJson(res, 400, { error: 'Invalid payload' }, req);

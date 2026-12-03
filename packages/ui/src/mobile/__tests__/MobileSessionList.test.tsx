@@ -4,7 +4,10 @@ import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { MobileSessionList, type MobileSession } from '../MobileSessionList.tsx';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
 
 const session = (over: Partial<MobileSession>): MobileSession => ({
   sessionId: 's1', providerSessionId: 'p1', displayName: '로그인 리팩터링', state: 'ready',
@@ -162,5 +165,68 @@ describe('MobileSessionList — grouped by project root', () => {
     render(<MobileSessionList sessions={[session({})]} onOpen={() => {}} loading={false} />);
     const pane = screen.getByTestId('pull-scroll').parentElement!.parentElement!;
     expect(pane.style.position).toBe('absolute');
+  });
+});
+
+describe('MobileSessionList — hiding on this phone', () => {
+  const HOUR = 3_600_000;
+
+  it('hides a session from the list, offers undo, and touches nothing else', () => {
+    const onOpen = vi.fn();
+    render(<MobileSessionList sessions={[session({ displayName: '지울 것' })]} onOpen={onOpen} loading={false} />);
+    fireEvent.click(screen.getByRole('button', { name: /목록에서 숨기기|Hide from list/ }));
+    expect(screen.queryByText('지울 것')).not.toBeInTheDocument();
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByRole('status')).toHaveTextContent(/숨겼습니다|Hidden/);
+    expect(screen.getByText(/숨긴 세션 1|Hidden on this phone 1/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /되돌리기|Undo/ }));
+    expect(screen.getByText('지울 것')).toBeInTheDocument();
+  });
+
+  it('remembers hidden sessions across reloads, and brings one back when it moves again', () => {
+    const { unmount } = render(<MobileSessionList sessions={[session({ lastActivityAt: 1000 })]} onOpen={() => {}} loading={false} />);
+    fireEvent.click(screen.getByRole('button', { name: /목록에서 숨기기|Hide from list/ }));
+    unmount();
+
+    const { rerender } = render(<MobileSessionList sessions={[session({ lastActivityAt: 1000 })]} onOpen={() => {}} loading={false} />);
+    expect(screen.queryByText('로그인 리팩터링')).not.toBeInTheDocument();
+    rerender(<MobileSessionList sessions={[session({ lastActivityAt: 2000 })]} onOpen={() => {}} loading={false} />);
+    expect(screen.getByText('로그인 리팩터링')).toBeInTheDocument();
+  });
+
+  it('folds long-quiet running sessions and can hide them all at once', () => {
+    const now = 100 * HOUR;
+    render(
+      <MobileSessionList
+        sessions={[
+          session({ sessionId: 'a', displayName: '지금 도는 것', state: 'using-tool', lastActivityAt: now }),
+          session({ sessionId: 'b', displayName: '어제 멈춘 것', state: 'ready', lastActivityAt: now - 20 * HOUR }),
+          session({ sessionId: 'c', displayName: '그제 멈춘 것', state: 'ready', lastActivityAt: now - 40 * HOUR }),
+        ]}
+        onOpen={() => {}}
+        loading={false}
+      />,
+    );
+    expect(screen.getByText('지금 도는 것')).toBeInTheDocument();
+    expect(screen.queryByText('어제 멈춘 것')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /조용한 세션 2|Quiet for 6h\+ 2/ }));
+    expect(screen.getByText('어제 멈춘 것')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /모두 숨기기|Hide all/ }));
+    expect(screen.queryByText('어제 멈춘 것')).not.toBeInTheDocument();
+    expect(screen.queryByText('그제 멈춘 것')).not.toBeInTheDocument();
+    expect(screen.getByText('지금 도는 것')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /다시 보이기|Show again/ }));
+    expect(screen.getByText('어제 멈춘 것')).toBeInTheDocument();
+  });
+
+  it('does not forget hidden sessions when the list failed to load', () => {
+    const { rerender } = render(<MobileSessionList sessions={[session({})]} onOpen={() => {}} loading={false} />);
+    fireEvent.click(screen.getByRole('button', { name: /목록에서 숨기기|Hide from list/ }));
+    rerender(<MobileSessionList sessions={[]} onOpen={() => {}} loading={false} error="HTTP 503" />);
+    rerender(<MobileSessionList sessions={[session({})]} onOpen={() => {}} loading={false} />);
+    expect(screen.queryByText('로그인 리팩터링')).not.toBeInTheDocument();
   });
 });

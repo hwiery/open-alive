@@ -31,9 +31,16 @@ fi
 
 case "$PORT" in (""|*[!0-9]*) PORT=3141 ;; esac
 
+# PROCESS: $PPID (the process that ran this hook — Claude, or a shell right
+# under it) and $HOSTNAME are bash builtins, so this costs no extra process.
+# The server resolves the pid to Claude once per session and later checks it
+# with kill(pid, 0) to notice sessions that died without a SessionEnd.
+
 curl -s -X POST "http://localhost:${PORT}/api/event" \
   -H "Content-Type: application/json" \
   "${AUTH[@]}" \
+  -H "X-Open-Alive-Pid: ${PPID}" \
+  -H "X-Open-Alive-Host: ${HOSTNAME}" \
   -m 2 \
   --data-binary @- > /dev/null 2>&1
 

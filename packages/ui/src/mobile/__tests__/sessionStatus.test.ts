@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { AgentState } from '@open-alive/core';
-import { sessionStatus, splitSessions, relativeTime } from '../sessionStatus.ts';
+import { sessionStatus, splitSessions, splitQuiet, relativeTime, QUIET_MS } from '../sessionStatus.ts';
 import type { MobileSession } from '../MobileSessionList.tsx';
 
 const session = (over: Partial<MobileSession>): MobileSession => ({
@@ -59,6 +59,20 @@ describe('splitSessions', () => {
     const { ended } = splitSessions(many, live([]), 30);
     expect(ended).toHaveLength(30);
     expect(ended[0]!.session.sessionId).toBe('e99');
+  });
+});
+
+describe('splitQuiet', () => {
+  it('folds running rows far behind the newest one, keeping order', () => {
+    const now = 100 * QUIET_MS;
+    const rows = [
+      { session: session({ sessionId: 'new', lastActivityAt: now }), status: 'working' as const },
+      { session: session({ sessionId: 'old', lastActivityAt: now - QUIET_MS - 1 }), status: 'idle' as const },
+      { session: session({ sessionId: 'edge', lastActivityAt: now - QUIET_MS }), status: 'idle' as const },
+    ];
+    const { recent, quiet } = splitQuiet(rows);
+    expect(recent.map((r) => r.session.sessionId)).toEqual(['new', 'edge']);
+    expect(quiet.map((r) => r.session.sessionId)).toEqual(['old']);
   });
 });
 

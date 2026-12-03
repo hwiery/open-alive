@@ -94,6 +94,25 @@ export function splitSessions(
   return { active, ended };
 }
 
+/**
+ * A running session this long behind the newest activity in the list is
+ * folded away as "quiet". Measured against the list's own newest timestamp
+ * (the PC's clock), not the phone's, so a skewed phone clock cannot fold
+ * everything. Mostly sessions whose process ended unseen on a PC that does not
+ * report process liveness yet; a session genuinely idle that long is still one
+ * tap away.
+ */
+export const QUIET_MS = 6 * 60 * 60 * 1000;
+
+/** Split running rows into the ones that moved recently and the quiet ones, order kept. */
+export function splitQuiet(rows: readonly SessionRow[], quietMs = QUIET_MS): { recent: SessionRow[]; quiet: SessionRow[] } {
+  const newest = rows.reduce((max, r) => Math.max(max, r.session.lastActivityAt), 0);
+  const recent: SessionRow[] = [];
+  const quiet: SessionRow[] = [];
+  for (const row of rows) (newest - row.session.lastActivityAt > quietMs ? quiet : recent).push(row);
+  return { recent, quiet };
+}
+
 export interface ProjectGroup {
   /** Project root: the workspace path the PC sidebar groups by. */
   key: string;
