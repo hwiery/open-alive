@@ -38,6 +38,7 @@ import { startWorkerLoop } from './promptWorker.js';
 import { createCanonicalPipeline } from './canonicalPipeline.js';
 import { createCatalogSignal } from './catalogSignal.js';
 import { resolveSessionTerminal } from './sessionTerminalLink.js';
+import { createSessionLiveness } from './sessionLiveness.js';
 import { readTranscriptConversation } from './transcriptLocator.js';
 import { augmentPath } from './envPath.js';
 import { createTicketStore } from './ticketStore.js';
@@ -161,6 +162,8 @@ try {
 }
 
 const despawnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Notices sessions whose Claude process died without a SessionEnd (null on Windows). */
+const sessionLiveness = createSessionLiveness();
 
 // Canonical (v2) dual-write. Runs beside the legacy SessionStore path, never in
 // front of it: if this cannot start, hooks keep flowing exactly as before
@@ -296,6 +299,7 @@ function onEvent(payload: HookEventPayload): void {
     }
     broadcaster.broadcast({ type: 'agent:spawn', agent });
   } else if (event === 'SessionEnd' || event === 'SubagentStop') {
+    sessionLiveness?.forget(agent.sessionId);
     // Every terminated session is now archived by the store, so a completed
     // record always exists. Take the most recent match (findLast) in case a
     // sessionId was ever reused across the process lifetime.
@@ -383,6 +387,7 @@ function renameAgent(sessionId: string, name: string | null): boolean {
 
 function removeAgent(sessionId: string): boolean {
   const ok = store.removeAgent(sessionId);
+  sessionLiveness?.forget(sessionId);
   if (ok) {
     broadcaster.broadcast({ type: 'agent:despawn', sessionId });
   }
@@ -829,8 +834,29 @@ function validateRemoteTicketCreate(input: { cwd: string; location?: { kind: str
 // guesses sent over the socket are never rate-limited.
 const authLimiter = createAuthLimiter();
 
+// Every 30s: drop sessions whose Claude process is gone. One kill(pid, 0) per
+// tracked session — no child process, no I/O. Reversible: the session's next
+// hook event (if it was somehow still alive) recreates it.
+const LIVENESS_SWEEP_MS = 30_000;
+const livenessTimer = sessionLiveness
+  ? setInterval(() => {
+    for (const sessionId of sessionLiveness.findDead(store.getAllAgents())) {
+      const timer = despawnTimers.get(sessionId);
+      if (timer) {
+        clearTimeout(timer);
+        despawnTimers.delete(sessionId);
+      }
+      if (removeAgent(sessionId)) console.log(`[liveness] ${sessionId}: process gone without SessionEnd, removed`);
+    }
+  }, LIVENESS_SWEEP_MS)
+  : null;
+livenessTimer?.unref();
+
 const httpServer = createHttpServer({
   onEvent,
+  noteHookProcess: sessionLiveness
+    ? (sessionId, pid, host) => sessionLiveness.note(sessionId, pid, host)
+    : undefined,
   getSnapshot,
   runs: runStore,
   remoteAccess,
@@ -1384,6 +1410,7 @@ process.on('SIGINT', () => {
   // terminals cleaned up via onClientDisconnect
   for (const timer of despawnTimers.values()) clearTimeout(timer);
   despawnTimers.clear();
+  if (livenessTimer) clearInterval(livenessTimer);
   metricsPoller.stop();
   usagePoller.stop();
   claudeAccounts.stop();
