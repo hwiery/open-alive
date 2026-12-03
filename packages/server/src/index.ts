@@ -75,7 +75,8 @@ import { createEvalStore } from './evalStore.js';
 import { verificationHealth, formatVerificationHealth } from './verificationHealth.js';
 import { buildMainPrompt, buildOrchestratorPrompt } from './ticketPrompt.js';
 import { loadServerEnv, SERVER_ENV_FILE } from './serverEnv.js';
-import { loadRemoteAccessConfig, createAuthLimiter } from './remoteAccess.js';
+import { loadRemoteAccessConfig, createAuthLimiter, needsLoopbackListener } from './remoteAccess.js';
+import { createServer as createHttpListener } from 'node:http';
 import { ensureLocalToken } from './localToken.js';
 import { authorizeUpgrade } from './wsAuth.js';
 import { isCwdAllowed } from './ticketRunner.js';
@@ -1371,6 +1372,19 @@ const stopWorkerLoop = startWorkerLoop();
 // broadcaster exists so state changes reach connected clients.
 void ticketRunner.recover();
 
+// Bound to one interface (e.g. "Tailscale only"): also listen on 127.0.0.1, or
+// the hooks and the desktop dashboard — which use localhost — are cut off.
+// Same handlers, so every request still goes through the same auth decision.
+const loopbackServer = needsLoopbackListener(HOST) ? createHttpListener() : null;
+if (loopbackServer) {
+  loopbackServer.on('request', (req, res) => httpServer.emit('request', req, res));
+  loopbackServer.on('upgrade', (req, socket, head) => httpServer.emit('upgrade', req, socket, head));
+  loopbackServer.on('error', (err) => {
+    console.warn(`[server] could not also listen on 127.0.0.1:${PORT} (${(err as Error).message}) — hooks on this machine cannot reach the server`);
+  });
+  loopbackServer.listen(PORT, '127.0.0.1', () => console.log(`[server] also bound to 127.0.0.1:${PORT}`));
+}
+
 httpServer.listen(PORT, HOST, () => {
   console.log(`
   ╔══════════════════════════════════════╗
@@ -1422,5 +1436,6 @@ process.on('SIGINT', () => {
   promptSubsystem?.close();
   broadcaster.close();
   httpServer.close();
+  loopbackServer?.close();
   process.exit(0);
 });

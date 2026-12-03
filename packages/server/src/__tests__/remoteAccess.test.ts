@@ -7,6 +7,7 @@ import {
   bearerFromHeaders,
   isRemoteAllowed,
   isLoopbackAddress,
+  needsLoopbackListener,
   authorizeRequest,
   createAuthLimiter,
   MIN_TOKEN_CHARS,
@@ -26,6 +27,18 @@ function config(over: Partial<Parameters<typeof authorizeRequest>[1]> = {}) {
     ...over,
   } as Parameters<typeof authorizeRequest>[1];
 }
+
+describe('needsLoopbackListener', () => {
+  it('adds a loopback listener only when bound to one non-loopback interface', () => {
+    expect(needsLoopbackListener('100.101.102.103')).toBe(true); // Tailscale only
+    expect(needsLoopbackListener('192.168.0.10')).toBe(true);
+    expect(needsLoopbackListener('0.0.0.0')).toBe(false);
+    expect(needsLoopbackListener('::')).toBe(false);
+    expect(needsLoopbackListener('127.0.0.1')).toBe(false);
+    expect(needsLoopbackListener('localhost')).toBe(false);
+    expect(needsLoopbackListener('::1')).toBe(false);
+  });
+});
 
 describe('isLoopbackAddress', () => {
   it('recognises v4, v6 and v4-mapped loopback', () => {
