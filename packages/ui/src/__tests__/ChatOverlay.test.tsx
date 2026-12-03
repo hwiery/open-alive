@@ -35,6 +35,7 @@ vi.mock('@xterm/xterm', () => {
       }
       open = vi.fn();
       write = vi.fn();
+      reset = vi.fn();
       dispose = vi.fn();
       focus = vi.fn();
       onData = vi.fn();
@@ -266,5 +267,67 @@ describe('ChatOverlay', () => {
       // But the + button and tab bar should be visible
       expect(screen.getByTitle('New tab')).toBeDefined();
     });
+  });
+});
+
+describe('ChatOverlay — sleeping tabs after a server restart', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    globalThis.localStorage?.removeItem?.('open-alive:open-tabs');
+  });
+
+  const seed = () =>
+    localStorage.setItem(
+      'open-alive:open-tabs',
+      JSON.stringify([
+        { tabId: 'tab-aaaa-1111', claudeSessionId: 'sess-a', cwd: '/w/alpha', label: 'alpha', mode: 'claude' },
+        { tabId: 'tab-bbbb-2222', claudeSessionId: 'sess-b', cwd: '/w/beta', label: 'beta', mode: 'claude' },
+      ]),
+    );
+
+  type Handler = (msg: import('@open-alive/core').WSServerMessage) => void;
+
+  it('resumes only the tab on screen, and the others when they are opened', async () => {
+    seed();
+    const onSpawn = vi.fn();
+    const ref = { current: null as Handler | null };
+    render(<ChatOverlay open={true} onToggle={() => {}} onSpawn={onSpawn} terminalEventRef={ref} />);
+    await act(async () => {
+      ref.current!({ type: 'terminal:dormant', tabId: 'tab-aaaa-1111', claudeSessionId: 'sess-a' });
+      ref.current!({ type: 'terminal:dormant', tabId: 'tab-bbbb-2222', claudeSessionId: 'sess-b' });
+    });
+    // The last restored tab is the active one.
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+    expect(onSpawn.mock.calls[0]![0]).toMatchObject({ tabId: 'tab-bbbb-2222', resumeSessionId: 'sess-b' });
+
+    await act(async () => { fireEvent.click(screen.getByText('alpha')); });
+    expect(onSpawn).toHaveBeenCalledTimes(2);
+    expect(onSpawn.mock.calls[1]![0]).toMatchObject({ tabId: 'tab-aaaa-1111', resumeSessionId: 'sess-a' });
+  });
+
+  it('resumes nothing while the terminal panel is closed', async () => {
+    seed();
+    const onSpawn = vi.fn();
+    const ref = { current: null as Handler | null };
+    render(<ChatOverlay open={false} onToggle={() => {}} onSpawn={onSpawn} terminalEventRef={ref} />);
+    await act(async () => {
+      ref.current!({ type: 'terminal:dormant', tabId: 'tab-aaaa-1111', claudeSessionId: 'sess-a' });
+      ref.current!({ type: 'terminal:missing', tabId: 'tab-bbbb-2222' });
+    });
+    expect(onSpawn).not.toHaveBeenCalled();
+  });
+
+  it('drops a tab another screen closed, without closing it again', async () => {
+    seed();
+    const onClose = vi.fn();
+    const ref = { current: null as Handler | null };
+    render(<ChatOverlay open={true} onToggle={() => {}} onClose={onClose} terminalEventRef={ref} />);
+    expect(screen.getByText('alpha')).toBeDefined();
+    await act(async () => { ref.current!({ type: 'terminal:closed', tabId: 'tab-aaaa-1111' }); });
+    expect(screen.queryByText('alpha')).toBeNull();
+    expect(screen.getByText('beta')).toBeDefined();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(localStorage.getItem('open-alive:open-tabs')).not.toContain('tab-aaaa-1111');
   });
 });

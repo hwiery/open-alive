@@ -179,3 +179,19 @@ describe('MobileTerminal', () => {
     expect(screen.getByText(/종료되었습니다|has exited/i)).toBeInTheDocument();
   });
 });
+
+describe('MobileTerminal — ending the session', () => {
+  it('offers "end session" only when allowed, and asks before ending', () => {
+    const onEnd = vi.fn();
+    const { rerender } = render(<MobileTerminal {...props({})} />);
+    expect(screen.queryByRole('button', { name: /세션 종료|End session/ })).not.toBeInTheDocument();
+
+    rerender(<MobileTerminal {...props({ onEnd })} />);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole('button', { name: /세션 종료|End session/ }));
+    expect(onEnd).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /세션 종료|End session/ }));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(2);
+  });
+});

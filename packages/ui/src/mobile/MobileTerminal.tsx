@@ -23,6 +23,8 @@ export interface MobileTerminalProps {
   onRefresh?: () => void | Promise<void>;
   /** Rows the pane can show; passed only for a pty the phone owns (see MobileXterm). */
   onFitRows?: (rows: number) => void;
+  /** End the session on the PC (asks first). Absent when this device may not, or nothing runs. */
+  onEnd?: () => void;
 }
 
 /**
@@ -51,7 +53,7 @@ const ZOOM_KEY = 'open-alive:mobile-terminal-zoom';
  * into a character-level emulator with a soft keyboard is worse than useless —
  * "read what it said, answer the prompt, press Ctrl-C" is what a phone is for.
  */
-export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exited, onBack, onSend, onKey, onRefresh, onFitRows }: MobileTerminalProps) {
+export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exited, onBack, onSend, onKey, onRefresh, onFitRows, onEnd }: MobileTerminalProps) {
   const { t } = useTranslation();
   const [line, setLine] = useState('');
   // Fit shrinks an 80+ column pty to the phone width; zoom keeps it readable and scrolls sideways.
@@ -105,6 +107,20 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
         >
           {zoomed ? t('mobile.terminalFit') : t('mobile.terminalZoom')}
         </button>
+        {onEnd && (
+          <button
+            onClick={() => {
+              // A real process stops here, so ask first; leaving the screen (‹) never does.
+              if (window.confirm(t('mobile.endSessionConfirm'))) onEnd();
+            }}
+            style={{
+              ...secondaryButton, ...TYPE.button, minHeight: 36, padding: '0 10px', flexShrink: 0,
+              color: 'var(--accent-red)', borderColor: 'var(--accent-red)',
+            }}
+          >
+            {t('mobile.endSession')}
+          </button>
+        )}
       </div>
 
       {/* No pull-to-refresh: a downward swipe here means "scroll back", and a

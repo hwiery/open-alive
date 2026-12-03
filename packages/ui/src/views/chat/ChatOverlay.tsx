@@ -538,6 +538,13 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
   spreadActiveRef.current = spreadActive;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
+  // Lazy resume: after a server restart a restored tab is not relaunched until
+  // it is actually shown, so dozens of tabs do not start `claude` all at once.
+  const surfaceVisibleRef = useRef(false);
+  surfaceVisibleRef.current = open || spreadActive;
+  /** tabId → Claude session id waiting to be resumed when the tab is shown. */
+  const pendingResumeRef = useRef(new Map<string, string>());
+  const resumeInPlaceRef = useRef<((tabId: string, claudeSessionId: string) => void) | null>(null);
   // Stable primitive keys so the spread effects re-run only when the tab *set* or a tab's
   // *status* changes — not on every terminal-output-driven `tabs` identity change.
   const spreadTabsKey = tabs.map((t) => t.id).join('|');
@@ -1050,7 +1057,8 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
     setTabs((prev) => prev.map((tb) => (tb.id === tabId ? { ...tb, accountLimit: undefined } : tb)));
   }, []);
 
-  const closeTab = useCallback((tabId: string) => {
+  const closeTab = useCallback((tabId: string, notifyServer = true) => {
+    pendingResumeRef.current.delete(tabId);
     const entry = termsRef.current.get(tabId);
     if (entry) {
       entry.term.dispose();
@@ -1066,7 +1074,7 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
       clearTimeout(timer);
       idleTimersRef.current.delete(tabId);
     }
-    onCloseRef.current?.(tabId);
+    if (notifyServer) onCloseRef.current?.(tabId);
 
     setTabs(prev => {
       const next = prev.filter(tab => tab.id !== tabId);
@@ -1317,6 +1325,21 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
         prev.map((tb) => (tb.id === tabId ? { ...tb, dormant: false, exited: false } : tb)),
       );
     };
+    resumeInPlaceRef.current = resumeInPlace;
+    // Resume now only if this is the tab on screen; otherwise leave it asleep
+    // until it is opened (see the effect below).
+    const resumeWhenShown = (tabId: string, claudeSessionId: string) => {
+      if (surfaceVisibleRef.current && activeTabIdRef.current === tabId) {
+        pendingResumeRef.current.delete(tabId);
+        resumeInPlace(tabId, claudeSessionId);
+        return;
+      }
+      pendingResumeRef.current.set(tabId, claudeSessionId);
+      const entry = termsRef.current.get(tabId);
+      entry?.term.reset();
+      entry?.term.write(`\x1b[2m[${t('terminal.dormantHint')}]\x1b[0m\r\n`);
+      setTabs((prev) => prev.map((tb) => (tb.id === tabId ? { ...tb, dormant: true } : tb)));
+    };
     terminalEventRef.current = (msg: WSServerMessage) => {
       if (msg.type === 'terminal:output') {
         termsRef.current.get(msg.tabId)?.term.write(msg.data);
@@ -1349,13 +1372,17 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
         );
       } else if (msg.type === 'terminal:dormant') {
         // The server restarted: no live pty, but it remembers this session id.
-        resumeInPlace(msg.tabId, msg.claudeSessionId);
+        resumeWhenShown(msg.tabId, msg.claudeSessionId);
       } else if (msg.type === 'terminal:missing') {
         // The server has no live pty AND no record for this tab. Resume from the
         // tab's OWN persisted claudeSessionId so it isn't left blank. If the tab
         // has no session id (nothing to resume), leave it as-is.
         const tab = tabsRef.current.find((tb) => tb.id === msg.tabId);
-        if (tab?.claudeSessionId) resumeInPlace(msg.tabId, tab.claudeSessionId);
+        if (tab?.claudeSessionId) resumeWhenShown(msg.tabId, tab.claudeSessionId);
+      } else if (msg.type === 'terminal:closed') {
+        // Closed on purpose from another screen (e.g. the phone): drop the tab
+        // so it is not resumed on the next reload. The server already closed it.
+        if (tabsRef.current.some((tb) => tb.id === msg.tabId)) closeTab(msg.tabId, false);
       } else if (msg.type === 'terminal:exited') {
         const timer = idleTimersRef.current.get(msg.tabId);
         if (timer) {
@@ -1382,7 +1409,7 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
     return () => {
       terminalEventRef.current = null;
     };
-  }, [terminalEventRef, markTabActivity]);
+  }, [terminalEventRef, markTabActivity, closeTab]);
 
   // Resize drag handler
   const handleResizeStart = useCallback((edge: 'bottom' | 'right') => {
@@ -1456,6 +1483,15 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
       }
     }
   }, [open, activeTabId, spreadActive]);
+
+  // A sleeping tab wakes (resumes its Claude session) when it is shown.
+  useEffect(() => {
+    if (!(open || spreadActive) || !activeTabId) return;
+    const sessionId = pendingResumeRef.current.get(activeTabId);
+    if (!sessionId) return;
+    pendingResumeRef.current.delete(activeTabId);
+    resumeInPlaceRef.current?.(activeTabId, sessionId);
+  }, [open, spreadActive, activeTabId]);
 
   // Spread View: interactive resizable tiling grid of live terminals. All the
   // DOM orchestration, gutters, drag-to-swap, keyboard shortcuts and hover hints

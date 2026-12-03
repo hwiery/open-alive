@@ -1258,6 +1258,9 @@ const broadcaster = new WSBroadcaster({
         console.error(`[session] failed to remove ${msg.tabId}:`, err),
       );
       lastTouchAt.delete(msg.tabId);
+      // Every screen drops the tab — otherwise the desktop keeps it and resumes
+      // the session on its next reload.
+      broadcaster.broadcast({ type: 'terminal:closed', tabId: msg.tabId });
       broadcastResumable();
     }
   },

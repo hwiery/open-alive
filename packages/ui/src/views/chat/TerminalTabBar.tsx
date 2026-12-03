@@ -232,7 +232,7 @@ export function TerminalTabBar({
                 {tab.sshError ? '⚠' : '⇄'}
               </span>
             )}
-            <span style={{ opacity: tab.exited ? 0.65 : 1, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ opacity: tab.exited || tab.dormant ? 0.65 : 1, display: 'flex', alignItems: 'center', gap: 4 }}>
               {tab.label}
               {accountsOn && tab.claudeAccount && (tab.mode ?? 'claude') === 'claude' && tab.source !== 'ssh' && (
                 <span

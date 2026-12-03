@@ -54,6 +54,9 @@ export type WSServerMessage =
   | { type: 'system:usage'; usage: UsageLimitsSnapshot }
   | { type: 'terminal:output'; tabId: string; data: string }
   | { type: 'terminal:exited'; tabId: string; exitCode: number }
+  // A client closed this terminal on purpose (`terminal:close`). Sent to every
+  // client so the other screens drop the tab too, instead of resuming it later.
+  | { type: 'terminal:closed'; tabId: string }
   | { type: 'terminal:ssh-error'; tabId: string; kind: SSHErrorKind; line: string }
   // Sent in response to `terminal:attach` when the pty is still alive: replays
   // the scrollback ring buffer so the reattaching browser restores its screen.
