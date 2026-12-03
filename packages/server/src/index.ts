@@ -39,6 +39,7 @@ import { createCanonicalPipeline } from './canonicalPipeline.js';
 import { createCatalogSignal } from './catalogSignal.js';
 import { resolveSessionTerminal } from './sessionTerminalLink.js';
 import { createSessionLiveness } from './sessionLiveness.js';
+import { TranscriptTitles, claudeProjectRoots } from './transcriptTitle.js';
 import { readTranscriptConversation } from './transcriptLocator.js';
 import { augmentPath } from './envPath.js';
 import { createTicketStore } from './ticketStore.js';
@@ -187,7 +188,9 @@ const execFileAsync = promisify(execFile);
 const catalogSignal = createCatalogSignal();
 const signalCatalogChanged = () => catalogSignal.signal();
 
+const transcriptTitles = new TranscriptTitles({ projectRoots: claudeProjectRoots() });
 const canonicalPipeline = createCanonicalPipeline({
+  providerTitle: (providerSessionId, transcriptPath) => transcriptTitles.get(providerSessionId, transcriptPath),
   dbPath: process.env.OPEN_ALIVE_EVENT_DB ?? join(ALIVE_DIR, 'alive.db'),
   locationId: 'local',
   onChange: signalCatalogChanged,

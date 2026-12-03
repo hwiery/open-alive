@@ -58,6 +58,11 @@ export interface CanonicalPipelineOptions {
    */
   readTranscript?: (providerSessionId: string) => { items: unknown[]; transcriptPath: string } | null;
   /**
+   * Claude's own title for a session (what its status line shows), so the list
+   * does not fall back to "새 세션 · hh:mm". Must be cheap and must not throw.
+   */
+  providerTitle?: (providerSessionId: string, transcriptPath?: string) => string | undefined;
+  /**
    * Called after the read model advances. Debounced by the caller if needed —
    * a busy session emits several events per second.
    */
@@ -251,6 +256,9 @@ export function createCanonicalPipeline(options: CanonicalPipelineOptions = {}):
         const ref = refs.findProviderRef(row.sessionId);
         const title = pickTitleSource({
           manual: row.displayName,
+          providerTitle: ref?.providerSessionId
+            ? options.providerTitle?.(ref.providerSessionId, row.transcriptPath)
+            : undefined,
           firstPrompt: row.firstPrompt,
           now: row.lastEventAt,
         });

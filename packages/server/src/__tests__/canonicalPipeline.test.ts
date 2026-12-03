@@ -156,6 +156,21 @@ describe('workspace tree — the server-owned catalog (§I.5)', () => {
     p.close();
   });
 
+  test("prefers Claude's own session title over the first prompt", async () => {
+    t = 0;
+    const asked: string[] = [];
+    const p = make({ providerTitle: (id) => { asked.push(id); return '로그인 리팩터링'; } });
+    await p.ingest(hook('SessionStart'));
+    await p.ingest(hook('UserPromptSubmit', { prompt: 'refactor the auth module' }));
+    await p.drain();
+
+    const session = p.tree().locations[0].workspaces[0].sessions[0];
+    expect(session.title).toBe('로그인 리팩터링');
+    expect(session.titleSource).toBe('provider');
+    expect(asked).toEqual([SID]);
+    p.close();
+  });
+
   test('exposes the provider session id and live state', async () => {
     t = 0;
     const p = make();
