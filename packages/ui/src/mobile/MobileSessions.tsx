@@ -173,7 +173,7 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
         if (msg.data) setHasOutput(true);
       } else if (msg.type === 'terminal:size' && msg.tabId === attachedTab) {
         feed.push({ kind: 'size', cols: msg.cols, rows: msg.rows });
-      } else if (msg.type === 'terminal:exited' && msg.tabId === attachedTab) {
+      } else if ((msg.type === 'terminal:exited' || msg.type === 'terminal:closed') && msg.tabId === attachedTab) {
         setExited(true);
       } else if ((msg.type === 'terminal:dormant' || msg.type === 'terminal:missing') && msg.tabId === attachedTab) {
         setExited(true);
@@ -232,6 +232,15 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
 
   const close = () => { setOpen(null); setAttachedTab(null); clearOutput(); };
 
+  /** Stop the session's Claude on the PC; the server tells every screen to drop the tab. */
+  const endSession = () => {
+    if (!attachedTab) return;
+    send({ type: 'terminal:close', tabId: attachedTab });
+    if (ownedTabRef.current?.tabId === attachedTab) ownedTabRef.current = null;
+    close();
+    void reload();
+  };
+
   if (open) {
     return (
       <MobileTerminal
@@ -246,6 +255,8 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
         onKey={(sequence) => attachedTab && send({ type: 'terminal:input', tabId: attachedTab, data: sequence })}
         onRefresh={attachedTab ? () => { clearOutput(); send({ type: 'terminal:attach', tabId: attachedTab }); } : undefined}
         onFitRows={ownedTabRef.current?.tabId === attachedTab ? fitOwnedRows : undefined}
+        // Closing is `shell`-level on the server too (remoteTerminal.ts).
+        onEnd={attachedTab && !exited && terminalLevel === 'shell' ? endSession : undefined}
       />
     );
   }
