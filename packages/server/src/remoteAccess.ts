@@ -91,6 +91,18 @@ export function isLoopbackAddress(addr: string | undefined): boolean {
   return addr === '::1' || addr === '::ffff:127.0.0.1' || addr.startsWith('127.');
 }
 
+/**
+ * Whether binding to `host` leaves this machine unable to reach the server on
+ * 127.0.0.1. True for one specific interface address (e.g. the Tailscale IP):
+ * the hooks and the desktop dashboard talk to localhost, so the server then
+ * also listens there. Wildcards already cover loopback.
+ */
+export function needsLoopbackListener(host: string): boolean {
+  const h = host.trim();
+  if (h === '' || h === '0.0.0.0' || h === '::' || h === '[::]') return false;
+  return h !== 'localhost' && !isLoopbackAddress(h);
+}
+
 const truthy = (v: string | undefined) => v === '1' || v?.toLowerCase() === 'true';
 
 /**
