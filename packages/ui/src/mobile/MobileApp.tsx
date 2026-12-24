@@ -10,12 +10,14 @@ import { MobileTicketDetail } from './MobileTicketDetail.tsx';
 import { mergeProjects } from './mobileProjects.ts';
 import { MobileSessions } from './MobileSessions.tsx';
 import { parseCapabilities, type RemoteCapabilities } from './capabilities.ts';
-import { COLORS, chip } from './styles.ts';
+import { COLORS, TYPE, chip } from './styles.ts';
 import { useVisualViewport } from './useVisualViewport.ts';
 import type { LiveSessions } from './sessionStatus.ts';
 import { UsageSummary } from '../components/UsageSummary.tsx';
 
 const API_BASE = `${window.location.protocol}//${window.location.hostname}:${window.location.port || '3141'}`;
+
+const CAPS_RETRY_MS = 2000;
 
 export interface MobileAppProps {
   subscribeRaw: RawMessageSubscribe;
@@ -28,11 +30,11 @@ export interface MobileAppProps {
 }
 
 /**
- * The whole phone experience: a list, a composer, and one ticket at a time.
+ * The whole phone experience: the running sessions first, then tickets.
  *
  * Deliberately not a shrunken dashboard. A phone is where you check what is
- * stuck, answer it, and start something — the terminals, the pixel office and
- * the analytics have no place on a 390px screen and, for a remote device, the
+ * stuck, answer it, and start something — the pixel office and the analytics
+ * have no place on a 390px screen and, for a remote device, the
  * server refuses most of them anyway.
  */
 export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, usageLimits = null }: MobileAppProps) {
@@ -42,8 +44,11 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
   const [screen, setScreen] = useState<'list' | 'compose'>('list');
   const [openId, setOpenId] = useState<string | null>(null);
   const [allowed, setAllowed] = useState<MobileProject[]>([]);
-  const [tab, setTab] = useState<'tickets' | 'sessions'>('tickets');
-  const [caps, setCaps] = useState<RemoteCapabilities>({ terminal: 'off', remote: false });
+  const [tab, setTab] = useState<'tickets' | 'sessions'>('sessions');
+  // Bumped by the brand button, so "home" also leaves an open terminal.
+  const [homeCount, setHomeCount] = useState(0);
+  // Null until the server has answered.
+  const [caps, setCaps] = useState<RemoteCapabilities | null>(null);
   const viewport = useVisualViewport();
   // Reset countdowns are minute-grained; a minute tick keeps them honest.
   const [now, setNow] = useState(() => Date.now());
@@ -59,15 +64,20 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
     height: viewport?.height ?? '100%',
   };
 
-  // Asked once: which controls this server will honour. A local-only server
-  // answers 401/404 here and the sessions tab simply stays hidden.
+  // Which controls this server will honour. A server without this surface
+  // answers 401/404 and the sessions tab stays hidden; one that could not be
+  // reached is asked again, or a bad first second would hide the tab for good.
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE}/api/remote/capabilities`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => { if (!cancelled && data) setCaps(parseCapabilities(data)); })
-      .catch(() => { /* older server, or offline */ });
-    return () => { cancelled = true; };
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      fetch(`${API_BASE}/api/remote/capabilities`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => { if (!cancelled) setCaps(parseCapabilities(data)); })
+        .catch(() => { if (!cancelled) retry = setTimeout(ask, CAPS_RETRY_MS); });
+    };
+    ask();
+    return () => { cancelled = true; clearTimeout(retry); };
   }, []);
 
   // The allowlist the server will actually accept. A local-only server answers
@@ -129,18 +139,23 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
     );
   }
 
-  const sessionsAvailable = caps.terminal !== 'off';
+  const sessionsAvailable = caps?.terminal !== 'off';
+  const shownTab = sessionsAvailable ? tab : 'tickets';
 
-  /** Back to the ticket list from wherever the user is. */
+  /** Back to the session list (tickets, where sessions are off) from wherever the user is. */
   const goHome = () => {
-    setTab('tickets');
+    setTab('sessions');
+    setHomeCount((n) => n + 1);
     setScreen('list');
     setOpenId(null);
   };
 
   const body =
-    tab === 'sessions' && sessionsAvailable ? (
-      <MobileSessions subscribeRaw={subscribeRaw} send={send} terminalLevel={caps.terminal} projects={projects} live={liveSessions} claudeAccounts={usageLimits?.claudeAccounts} />
+    shownTab === 'sessions' ? (
+      caps === null ? (
+        <p style={{ ...TYPE.body, color: COLORS.muted, textAlign: 'center', marginTop: 48 }}>{t('mobile.sessionsLoading')}</p>
+      ) :
+      <MobileSessions key={homeCount} subscribeRaw={subscribeRaw} connected={connected} send={send} terminalLevel={caps.terminal} projects={projects} live={liveSessions} claudeAccounts={usageLimits?.claudeAccounts} />
     ) : (
       <MobileTicketList
         tickets={tickets}
@@ -163,7 +178,7 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
         }}
       >
         {/* The mark is the way home: from four screens deep, one tap lands on
-            the ticket list rather than four taps on a back arrow. */}
+            the session list rather than four taps on a back arrow. */}
         <button
           onClick={goHome}
           aria-label={t('mobile.home')}
@@ -177,19 +192,19 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
           open-alive
         </button>
         <div role="tablist" style={{ display: 'flex', gap: 4, marginLeft: 'auto' }}>
-          {(['tickets', 'sessions'] as const).map((id) => {
+          {(['sessions', 'tickets'] as const).map((id) => {
             if (id === 'sessions' && !sessionsAvailable) return null;
             return (
               <button
                 key={id}
                 role="tab"
-                aria-selected={tab === id}
+                aria-selected={shownTab === id}
                 onClick={() => setTab(id)}
                 style={{
                   ...chip,
-                  border: `1px solid ${tab === id ? COLORS.accent : COLORS.border}`,
-                  background: tab === id ? COLORS.accent : 'transparent',
-                  color: tab === id ? 'var(--on-accent)' : COLORS.muted,
+                  border: `1px solid ${shownTab === id ? COLORS.accent : COLORS.border}`,
+                  background: shownTab === id ? COLORS.accent : 'transparent',
+                  color: shownTab === id ? 'var(--on-accent)' : COLORS.muted,
                 }}
               >
                 {t(id === 'tickets' ? 'mobile.tabTickets' : 'mobile.tabSessions')}
@@ -199,7 +214,7 @@ export function MobileApp({ subscribeRaw, connected, send, liveSessions = null, 
         </div>
       </div>
       {/* Tickets tab only: an open terminal needs every row, more so with the keyboard up. */}
-      {usageLimits && tab === 'tickets' && (
+      {usageLimits && shownTab === 'tickets' && (
         <div style={{ flexShrink: 0, padding: '6px 12px', borderBottom: `1px solid ${COLORS.border}` }}>
           <UsageSummary usage={usageLimits} now={now} layout="stacked" />
         </div>

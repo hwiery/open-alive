@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import QRCode from 'qrcode';
+import { copyText } from '../lib/clipboard.ts';
 import { FolderPicker } from '../views/tickets/FolderPicker.tsx';
 
 const API_BASE = `${window.location.protocol}//${window.location.hostname}:${window.location.port || '3141'}`;
@@ -141,7 +142,8 @@ export function MobileSettingsPanel({ active }: { active: boolean }) {
     ) : null;
 
   const copy = (text: string, key: string) => {
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyText(text).then((ok) => {
+      if (!ok) return;
       setCopied(key);
       setTimeout(() => setCopied(null), 1500);
     });

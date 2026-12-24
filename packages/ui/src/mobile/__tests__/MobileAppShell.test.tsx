@@ -31,22 +31,44 @@ describe('MobileApp shell', () => {
     expect(home.getBoundingClientRect().x).toBeLessThanOrEqual(tab.getBoundingClientRect().x);
   });
 
-  it('returns to the ticket list when the brand is tapped', async () => {
+  it('opens on sessions, listed before tickets', async () => {
     render(<MobileApp subscribeRaw={noopSub} connected send={() => {}} />);
-    const sessions = await screen.findByRole('tab', { name: /세션|Sessions/ });
-    fireEvent.click(sessions);
-    await waitFor(() => expect(sessions).toHaveAttribute('aria-selected', 'true'));
+    const tabs = await screen.findAllByRole('tab');
+    expect(tabs[0]).toHaveTextContent(/세션|Sessions/);
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('button', { name: /새 터미널|New terminal/ })).toBeInTheDocument();
+  });
+
+  it('asks for capabilities again when the first request never arrived', async () => {
+    const working = globalThis.fetch;
+    let failed = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!failed && String(url).includes('/api/remote/capabilities')) {
+        failed = true;
+        throw new TypeError('Load failed');
+      }
+      return working(url);
+    }));
+    render(<MobileApp subscribeRaw={noopSub} connected send={() => {}} />);
+    expect(await screen.findByRole('button', { name: /새 터미널|New terminal/ }, { timeout: 5000 })).toBeInTheDocument();
+  });
+
+  it('returns to the session list when the brand is tapped', async () => {
+    render(<MobileApp subscribeRaw={noopSub} connected send={() => {}} />);
+    const tickets = await screen.findByRole('tab', { name: /티켓|Tickets/ });
+    fireEvent.click(tickets);
+    await waitFor(() => expect(tickets).toHaveAttribute('aria-selected', 'true'));
     fireEvent.click(screen.getByRole('button', { name: /홈|Home/ }));
     await waitFor(() =>
-      expect(screen.getByRole('tab', { name: /티켓|Tickets/ })).toHaveAttribute('aria-selected', 'true'),
+      expect(screen.getByRole('tab', { name: /세션|Sessions/ })).toHaveAttribute('aria-selected', 'true'),
     );
   });
 
   it('hides the sessions tab when the server never opened that surface', async () => {
     stubFetch('off');
     render(<MobileApp subscribeRaw={noopSub} connected send={() => {}} />);
-    await screen.findByRole('button', { name: /홈|Home/ });
-    expect(screen.queryByRole('tab', { name: /세션|Sessions/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('tab', { name: /세션|Sessions/ })).not.toBeInTheDocument());
+    expect(screen.getByRole('tab', { name: /티켓|Tickets/ })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('shows Claude and Codex usage under the bar on the tickets tab, nothing before the first poll', async () => {
@@ -56,7 +78,7 @@ describe('MobileApp shell', () => {
       codex: { fiveHour: null, sevenDay: { utilization: 0.13, resetsAt: null }, observedAt: Date.now() },
     };
     const { rerender } = render(<MobileApp subscribeRaw={noopSub} connected send={() => {}} />);
-    await screen.findByRole('button', { name: /홈|Home/ });
+    fireEvent.click(await screen.findByRole('tab', { name: /티켓|Tickets/ }));
     expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
     rerender(<MobileApp subscribeRaw={noopSub} connected send={() => {}} usageLimits={usageLimits} />);
     expect(screen.getByTestId('usage-claude').textContent).toContain('5H23%·7D41%');

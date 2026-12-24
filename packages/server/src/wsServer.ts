@@ -7,6 +7,7 @@ import { isRemoteWsMessageAllowed, selectWsProtocol } from './wsAuth.js';
 import type { RemoteTerminalLevel } from './remoteTerminal.js';
 
 const MAX_CLIENTS = 50;
+const HEARTBEAT_MS = 30_000;
 
 export interface WSBroadcasterOptions {
   getSnapshot: () => { agents: unknown[]; recentEvents: unknown[]; completedSessions: unknown[]; stats: unknown; resumableSessions: unknown[] };
@@ -28,6 +29,8 @@ export interface WSBroadcasterOptions {
    */
   getUsageLimits?: () => UsageLimitsSnapshot | null;
   maxClients?: number;
+  /** Heartbeat period; a client silent for a whole period is dropped. */
+  heartbeatMs?: number;
   onClientMessage?: (ws: WebSocket, msg: WSClientMessage) => void;
   onClientDisconnect?: (ws: WebSocket) => void;
   /** How much of the terminal a device connection may drive. Default: none. */
@@ -43,6 +46,8 @@ export interface WSConnectionMeta {
 export class WSBroadcaster {
   private wss: WebSocketServer;
   private clients = new Set<WebSocket>();
+  /** Clients that answered since the last heartbeat. */
+  private responsive = new WeakSet<WebSocket>();
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private getSnapshot: WSBroadcasterOptions['getSnapshot'];
   private getRunTree?: WSBroadcasterOptions['getRunTree'];
@@ -74,6 +79,8 @@ export class WSBroadcaster {
         return;
       }
       this.clients.add(ws);
+      this.responsive.add(ws);
+      ws.on('pong', () => this.responsive.add(ws));
       console.log(`[ws] client connected (${this.clients.size} total)`);
 
       this.send(ws, { type: 'snapshot', ...this.getSnapshot() } as WSServerMessage);
@@ -82,6 +89,7 @@ export class WSBroadcaster {
       this.sendUsageLimits(ws);
 
       ws.on('message', (raw) => {
+        this.responsive.add(ws);
         const msg = parseClientMessage(raw.toString());
         if (!msg) {
           // Malformed or schema-invalid payload — drop it rather than trusting a
@@ -123,8 +131,18 @@ export class WSBroadcaster {
     });
 
     this.heartbeatInterval = setInterval(() => {
+      // A phone that slept or changed networks never says goodbye. Left alone,
+      // its socket keeps a client slot and every terminal subscription.
+      for (const client of this.clients) {
+        if (!this.responsive.has(client)) {
+          client.terminate();
+          continue;
+        }
+        this.responsive.delete(client);
+        client.ping();
+      }
       this.broadcast({ type: 'system:heartbeat', timestamp: Date.now() });
-    }, 30_000);
+    }, options.heartbeatMs ?? HEARTBEAT_MS);
   }
 
   /** Send the run tree when the registry is wired; a no-op otherwise. */

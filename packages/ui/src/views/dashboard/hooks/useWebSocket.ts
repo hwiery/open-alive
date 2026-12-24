@@ -30,6 +30,15 @@ export interface DashboardState {
 // the user can see the lifecycle ending, then disappear from the list.
 const DESPAWN_PRUNE_MS = 60_000;
 
+const RECONNECT_MS = 2_000;
+/** A handshake still pending after this is abandoned and retried. */
+const CONNECT_TIMEOUT_MS = 8_000;
+/** The server sends a heartbeat every 30s; silence past this is worth a ping. */
+const STALE_MS = 45_000;
+const WATCHDOG_MS = 10_000;
+/** How long the server has to answer a ping before the socket counts as dead. */
+const PONG_TIMEOUT_MS = 5_000;
+
 export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) => void) {
   const [state, setState] = useState<DashboardState>({
     agents: new Map(),
@@ -43,9 +52,30 @@ export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) 
   });
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const connectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const probeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastMessageAt = useRef(0);
   const despawnTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
+  /**
+   * Let go of the current socket without waiting for its close event: on a dead
+   * network path that event can take minutes. Its handlers go first, so a late
+   * event cannot touch the socket that replaces it.
+   */
+  const dropSocket = useCallback(() => {
+    clearTimeout(reconnectTimer.current);
+    clearTimeout(connectTimer.current);
+    clearTimeout(probeTimer.current);
+    probeTimer.current = undefined;
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (!ws) return;
+    ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+    ws.close();
+  }, []);
+
   const connect = useCallback(() => {
+    dropSocket();
     // The token rides the subprotocol: a browser cannot set a header on a
     // socket, and a remote-mode server refuses an unauthenticated upgrade.
     const protocols = wsProtocols();
@@ -60,15 +90,18 @@ export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) 
       ws = new WebSocket(url);
     }
     wsRef.current = ws;
+    connectTimer.current = setTimeout(connect, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
+      clearTimeout(connectTimer.current);
+      lastMessageAt.current = Date.now();
       setState(prev => ({ ...prev, connected: true }));
     };
 
     ws.onclose = () => {
+      dropSocket();
       setState(prev => ({ ...prev, connected: false }));
-      // Reconnect after 2s
-      reconnectTimer.current = setTimeout(connect, 2000);
+      reconnectTimer.current = setTimeout(connect, RECONNECT_MS);
     };
 
     ws.onerror = (event) => {
@@ -78,6 +111,10 @@ export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) 
     };
 
     ws.onmessage = (event) => {
+      lastMessageAt.current = Date.now();
+      // Anything received proves the socket is alive.
+      clearTimeout(probeTimer.current);
+      probeTimer.current = undefined;
       let msg: WSServerMessage;
       try {
         msg = JSON.parse(event.data) as WSServerMessage;
@@ -217,7 +254,21 @@ export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) 
         return { agents, events, completedSessions, stats: prev.stats, connected: true, systemMetrics: prev.systemMetrics, usageLimits: prev.usageLimits, resumableSessions: prev.resumableSessions };
       });
     };
-  }, [url, onRawMessage]);
+  }, [url, onRawMessage, dropSocket]);
+
+  /** Ask the server for a sign of life; replace the socket when none comes. */
+  const probe = useCallback(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || probeTimer.current !== undefined) return;
+    ws.send(JSON.stringify({ type: 'ping' } satisfies WSClientMessage));
+    probeTimer.current = setTimeout(() => {
+      probeTimer.current = undefined;
+      // The drop must be visible as `connected: false`: views reattach their
+      // terminals on the way back up.
+      setState(prev => ({ ...prev, connected: false }));
+      connect();
+    }, PONG_TIMEOUT_MS);
+  }, [connect]);
 
   const send = useCallback((msg: WSClientMessage) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -227,11 +278,31 @@ export function useWebSocket(url: string, onRawMessage?: (msg: WSServerMessage) 
 
   useEffect(() => {
     connect();
-    return () => {
-      clearTimeout(reconnectTimer.current);
-      wsRef.current?.close();
+    return dropSocket;
+  }, [connect, dropSocket]);
+
+  // A phone freezes the page when the screen locks or the app changes, and the
+  // socket often dies there without a close event: it still reads OPEN while
+  // nothing arrives. Check on every return to the page, and on long silence.
+  useEffect(() => {
+    const wake = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (wsRef.current) probe();
+      else connect(); // waiting out the retry delay; the user is looking now
     };
-  }, [connect]);
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastMessageAt.current > STALE_MS) probe();
+    }, WATCHDOG_MS);
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('pageshow', wake);
+    window.addEventListener('online', wake);
+    return () => {
+      clearInterval(watchdog);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('pageshow', wake);
+      window.removeEventListener('online', wake);
+    };
+  }, [connect, probe]);
 
   // Auto-prune `despawning` agents after DESPAWN_PRUNE_MS. Runs on every agents
   // map update, but each operation is idempotent (timer registered only if missing,

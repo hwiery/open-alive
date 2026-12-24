@@ -21,11 +21,23 @@ const API_BASE = `${window.location.protocol}//${window.location.hostname}:${win
 
 /** How often the session list is refetched. */
 const POLL_MS = 4000;
+/** Retry delay when the terminal lookup could not reach the server. */
+const LOOKUP_RETRY_MS = 2000;
+/** Why there is no running terminal to show; each reads differently to the user. */
+type Ended = 'exited' | 'external' | 'dormant' | 'failed';
+const ENDED_NOTE: Record<Ended, string> = {
+  exited: 'mobile.terminalGone',
+  external: 'mobile.terminalExternal',
+  dormant: 'mobile.terminalDormant',
+  failed: 'mobile.terminalLookupFailed',
+};
 /** Columns for a shell the phone starts: a phone reading 80-column output is a wall of broken lines. */
 const PHONE_COLS = 60;
 
 export interface MobileSessionsProps {
   subscribeRaw: RawMessageSubscribe;
+  /** Socket state. Coming back up reattaches the open terminal. */
+  connected?: boolean;
   send: (msg: WSClientMessage) => void;
   terminalLevel: RemoteTerminalLevel;
   /** Where a phone-started shell may run; only used at the `shell` level. */
@@ -94,7 +106,12 @@ export function flattenTree(tree: Tree): MobileSession[] {
  * shows and a phone has room for one of them — and only the terminal can be
  * answered.
  */
-export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, live = null, claudeAccounts }: MobileSessionsProps) {
+export function MobileSessions({ subscribeRaw, connected = true, send, terminalLevel, projects, live: liveNow = null, claudeAccounts }: MobileSessionsProps) {
+  // Keep the last known list through a drop: falling back to the catalog for a
+  // few seconds would reshuffle running and ended sessions on every reconnect.
+  const lastLive = useRef<LiveSessions>(liveNow);
+  if (liveNow) lastLive.current = liveNow;
+  const live = liveNow ?? lastLive.current;
   const { t } = useTranslation();
   const localModel = useLocalModel();
   const [sessions, setSessions] = useState<MobileSession[]>([]);
@@ -112,7 +129,14 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
     setFeed(createTermFeed());
     setHasOutput(false);
   }, []);
-  const [exited, setExited] = useState(false);
+  const [ended, setEnded] = useState<Ended | null>(null);
+  // Which open is current, so a slow lookup cannot take over a later one.
+  const openSeq = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => {
+    openSeq.current += 1;
+    clearTimeout(retryTimer.current);
+  }, []);
   const [picking, setPicking] = useState(false);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -174,32 +198,54 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
       } else if (msg.type === 'terminal:size' && msg.tabId === attachedTab) {
         feed.push({ kind: 'size', cols: msg.cols, rows: msg.rows });
       } else if ((msg.type === 'terminal:exited' || msg.type === 'terminal:closed') && msg.tabId === attachedTab) {
-        setExited(true);
-      } else if ((msg.type === 'terminal:dormant' || msg.type === 'terminal:missing') && msg.tabId === attachedTab) {
-        setExited(true);
+        setEnded('exited');
+      } else if (msg.type === 'terminal:dormant' && msg.tabId === attachedTab) {
+        setEnded('dormant');
+      } else if (msg.type === 'terminal:missing' && msg.tabId === attachedTab) {
+        setEnded('exited');
       }
     });
   }, [attachedTab, subscribeRaw, feed]);
 
   /** Open a session straight into its pty; a session Alive never spawned has none. */
   const openSession = useCallback(async (session: MobileSession) => {
+    const seq = ++openSeq.current;
+    clearTimeout(retryTimer.current);
     setOpen(session);
     clearOutput();
-    setExited(false);
+    setEnded(null);
     setAttachedTab(null);
     try {
       const res = await fetch(`${API_BASE}/api/v2/sessions/${encodeURIComponent(session.sessionId)}/terminal`);
-      const data = res.ok ? ((await res.json()) as { live?: boolean; tabId?: string }) : null;
+      const data = res.ok ? ((await res.json()) as { live?: boolean; tabId?: string; reason?: string }) : null;
+      if (seq !== openSeq.current) return;
       if (data?.live && data.tabId) {
         setAttachedTab(data.tabId);
         send({ type: 'terminal:attach', tabId: data.tabId });
+      } else if (!data || data.reason === 'lookup-failed') {
+        setEnded('failed');
       } else {
-        setExited(true);
+        setEnded(data.tabId ? 'dormant' : 'external');
       }
     } catch {
-      setExited(true);
+      // The server was not reached, which says nothing about the session.
+      if (seq !== openSeq.current) return;
+      retryTimer.current = setTimeout(() => void openSession(session), LOOKUP_RETRY_MS);
     }
   }, [send, clearOutput]);
+
+  // The server forgets a dropped socket's subscriptions, so a new connection
+  // gets no terminal output until it attaches again.
+  const wasConnected = useRef(connected);
+  useEffect(() => {
+    const cameBack = connected && !wasConnected.current;
+    wasConnected.current = connected;
+    if (!cameBack) return;
+    void reload();
+    if (!open || ended) return;
+    if (attachedTab) send({ type: 'terminal:attach', tabId: attachedTab });
+    else void openSession(open);
+  }, [connected, open, ended, attachedTab, send, reload, openSession]);
 
   /**
    * Start a terminal from the phone, the way the PC dialog does: Claude with a
@@ -209,16 +255,18 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
    * told about, and a phone reading 80-column output is a wall of broken lines.
    */
   const spawn = useCallback(({ cwd, mode, skipPermissions, claudeAccount }: MobileSpawnRequest) => {
+    openSeq.current += 1;
     const tabId = `phone-${uuid()}`;
     ownedTabRef.current = { tabId, rows: 24 };
     setPicking(false);
     clearOutput();
-    setExited(false);
+    setEnded(null);
     pushRecentFolder(cwd);
     const name = sessionsRef.current.find((s) => s.cwd === cwd)?.projectName || projectName(cwd);
-    setOpen({ sessionId: tabId, providerSessionId: '', displayName: name, state: 'running', cwd, lastActivityAt: Date.now(), needsApproval: false });
+    const claudeId = uuid();
+    setOpen({ sessionId: tabId, providerSessionId: mode === 'claude' ? claudeId : '', displayName: name, state: 'running', cwd, lastActivityAt: Date.now(), needsApproval: false });
     setAttachedTab(tabId);
-    send(phoneSpawnMessage({ tabId, cwd, mode, skipPermissions, sessionId: uuid(), ...(claudeAccount ? { claudeAccount } : {}) }));
+    send(phoneSpawnMessage({ tabId, cwd, mode, skipPermissions, sessionId: claudeId, ...(claudeAccount ? { claudeAccount } : {}) }));
     send({ type: 'terminal:resize', tabId, cols: PHONE_COLS, rows: 24 });
   }, [send, clearOutput]);
 
@@ -230,7 +278,7 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
     send({ type: 'terminal:resize', tabId: owned.tabId, cols: PHONE_COLS, rows });
   }, [attachedTab, send]);
 
-  const close = () => { setOpen(null); setAttachedTab(null); clearOutput(); };
+  const close = () => { openSeq.current += 1; clearTimeout(retryTimer.current); setOpen(null); setAttachedTab(null); clearOutput(); };
 
   /** Stop the session's Claude on the PC; the server tells every screen to drop the tab. */
   const endSession = () => {
@@ -246,17 +294,26 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
       <MobileTerminal
         title={open.displayName || open.sessionId.slice(0, 12)}
         subtitle={projectName(open.cwd)}
+        // A phone-started tab enters the catalog under its Claude id a moment later.
+        sessionId={sessions.find((s) => s.sessionId === open.sessionId || (open.providerSessionId && s.providerSessionId === open.providerSessionId))?.sessionId ?? null}
         feed={feed}
         hasOutput={hasOutput}
         canType={attachedTab !== null && (terminalLevel === 'input' || terminalLevel === 'shell')}
-        exited={exited}
+        exited={ended !== null}
+        endedNote={ended ? t(ENDED_NOTE[ended]) : undefined}
+        connected={connected}
         onBack={close}
         onSend={(data) => attachedTab && send({ type: 'terminal:input', tabId: attachedTab, data })}
         onKey={(sequence) => attachedTab && send({ type: 'terminal:input', tabId: attachedTab, data: sequence })}
-        onRefresh={attachedTab ? () => { clearOutput(); send({ type: 'terminal:attach', tabId: attachedTab }); } : undefined}
+        onRefresh={() => {
+          if (!attachedTab) return openSession(open);
+          clearOutput();
+          setEnded(null);
+          send({ type: 'terminal:attach', tabId: attachedTab });
+        }}
         onFitRows={ownedTabRef.current?.tabId === attachedTab ? fitOwnedRows : undefined}
         // Closing is `shell`-level on the server too (remoteTerminal.ts).
-        onEnd={attachedTab && !exited && terminalLevel === 'shell' ? endSession : undefined}
+        onEnd={attachedTab && !ended && connected && terminalLevel === 'shell' ? endSession : undefined}
       />
     );
   }
@@ -279,6 +336,7 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
     <>
       <MobileSessionList
         sessions={sessions}
+        connected={connected}
         loading={loading}
         error={loadError}
         onOpen={(id) => {
@@ -290,7 +348,7 @@ export function MobileSessions({ subscribeRaw, send, terminalLevel, projects, li
       />
       {terminalLevel === 'shell' && (
         <div style={actionBar}>
-          <button style={primaryButton} onClick={() => setPicking(true)}>{t('mobile.terminalNew')}</button>
+          <button style={{ ...primaryButton, opacity: connected ? 1 : 0.5 }} disabled={!connected} onClick={() => setPicking(true)}>{t('mobile.terminalNew')}</button>
         </div>
       )}
     </>

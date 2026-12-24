@@ -4,6 +4,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useSettings, resolveTerminalTheme, getFontFamily, TERMINAL_MIN_CONTRAST, effectiveTerminalBackground } from '../services/settings.ts';
 import { useAppTheme } from '../services/appearance.ts';
 import type { TermFeed } from './termFeed.ts';
+import { bufferText } from './terminalText.ts';
 
 /**
  * The phone's terminal pane — the same emulator the desktop uses.
@@ -119,9 +120,11 @@ export interface MobileXtermProps {
    * be resized to it — resizing a shared one would reflow the desktop too.
    */
   onFitRows?: (rows: number) => void;
+  /** Filled with a reader for the terminal's text while mounted. */
+  textRef?: { current: (() => string) | null };
 }
 
-export function MobileXterm({ feed, zoomed = false, onFitRows }: MobileXtermProps) {
+export function MobileXterm({ feed, zoomed = false, onFitRows, textRef }: MobileXtermProps) {
   const settings = useSettings().terminal;
   const appTheme = useAppTheme();
   const theme = resolveTerminalTheme(settings.themeId, settings.colorOverrides, appTheme);
@@ -252,6 +255,7 @@ export function MobileXterm({ feed, zoomed = false, onFitRows }: MobileXtermProp
     });
     term.open(host);
     termRef.current = term;
+    if (textRef) textRef.current = () => bufferText(term.buffer.active);
     refit();
 
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => refit()) : null;
@@ -261,6 +265,7 @@ export function MobileXterm({ feed, zoomed = false, onFitRows }: MobileXtermProp
     return () => {
       observer?.disconnect();
       termRef.current = null;
+      if (textRef) textRef.current = null;
       term.dispose();
     };
     // Mount-only: later settings changes are applied by the effect below.
@@ -274,7 +279,9 @@ export function MobileXterm({ feed, zoomed = false, onFitRows }: MobileXtermProp
       const term = termRef.current;
       if (!term) return;
       if (event.kind === 'data') term.write(event.data);
-      else if (event.kind === 'reset') term.reset();
+      // RIS, not `term.reset()`: writes are queued, so a direct reset would run
+      // before bytes already waiting and leave them on top of the replay.
+      else if (event.kind === 'reset') term.write('\x1bc');
       else {
         gridRef.current = { cols: event.cols, rows: event.rows };
         refit();

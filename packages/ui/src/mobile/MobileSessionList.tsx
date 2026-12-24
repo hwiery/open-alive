@@ -26,6 +26,8 @@ export interface MobileSession {
 export interface MobileSessionListProps {
   sessions: MobileSession[];
   loading: boolean;
+  /** Socket state; a disconnected phone is showing stale rows. */
+  connected?: boolean;
   /** Why the list could not be fetched; null when the last fetch worked. */
   error?: string | null;
   onOpen: (sessionId: string) => void;
@@ -48,7 +50,7 @@ const UNDO_MS = 5000;
  * Each card leads with what you open the phone to learn — is it waiting on me,
  * which session is it, and when did it last move — and only then where it runs.
  */
-export function MobileSessionList({ sessions, loading, error = null, onOpen, onRefresh, live = null, now = Date.now() }: MobileSessionListProps) {
+export function MobileSessionList({ sessions, loading, connected = true, error = null, onOpen, onRefresh, live = null, now = Date.now() }: MobileSessionListProps) {
   const { t } = useTranslation();
   const [showEnded, setShowEnded] = useState(() => readTerminalPref(browserStorage(), SHOW_ENDED_KEY) === '1');
   const [showQuiet, setShowQuiet] = useState(() => readTerminalPref(browserStorage(), SHOW_QUIET_KEY) === '1');
@@ -188,6 +190,9 @@ export function MobileSessionList({ sessions, loading, error = null, onOpen, onR
       {/* No title bar — the tab above names this list. Bottom padding (from
           `body`) clears the fixed "new terminal" bar. */}
       <PullToRefresh onRefresh={onRefresh} style={{ ...body, paddingTop: 12 }}>
+        {!connected && (
+          <p role="status" style={{ ...TYPE.label, color: 'var(--accent-amber)', margin: '0 2px 10px' }}>{t('mobile.reconnecting')}</p>
+        )}
         {error && (
           <p role="alert" style={{ ...TYPE.body, color: 'var(--accent-red)', margin: '8px 2px 16px' }}>
             {t('mobile.sessionsError', { detail: error })}
