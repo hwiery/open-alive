@@ -1,14 +1,17 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { browserStorage, readTerminalPref, saveTerminalPref } from '../state/terminalDock.ts';
 import { useTranslation } from 'react-i18next';
 import { COLORS, screen, topBar, secondaryButton, input, TYPE, clamp1 } from './styles.ts';
 import { MobileXterm } from './MobileXterm.tsx';
+import { MobileCopySheet } from './MobileCopySheet.tsx';
 import type { TermFeed } from './termFeed.ts';
 
 export interface MobileTerminalProps {
   title: string;
   /** The checkout this pty runs in, shown under the title. */
   subtitle?: string;
+  /** Catalog id, for copying from the conversation; null when there is none. */
+  sessionId?: string | null;
   /** Raw pty bytes and size changes, drained by the emulator. */
   feed: TermFeed;
   /** False until the pty has sent anything, so the pane can say it is connecting. */
@@ -16,6 +19,10 @@ export interface MobileTerminalProps {
   /** False at the `watch` level: the pane renders, the keyboard does not. */
   canType: boolean;
   exited: boolean;
+  /** Why there is nothing running here; defaults to "this terminal has exited". */
+  endedNote?: string;
+  /** Socket state; while down, input is held back rather than lost. */
+  connected?: boolean;
   onBack: () => void;
   onSend: (data: string) => void;
   onKey: (sequence: string) => void;
@@ -53,9 +60,12 @@ const ZOOM_KEY = 'open-alive:mobile-terminal-zoom';
  * into a character-level emulator with a soft keyboard is worse than useless —
  * "read what it said, answer the prompt, press Ctrl-C" is what a phone is for.
  */
-export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exited, onBack, onSend, onKey, onRefresh, onFitRows, onEnd }: MobileTerminalProps) {
+export function MobileTerminal({ title, subtitle, sessionId = null, feed, hasOutput, canType, exited, endedNote, connected = true, onBack, onSend, onKey, onRefresh, onFitRows, onEnd }: MobileTerminalProps) {
   const { t } = useTranslation();
   const [line, setLine] = useState('');
+  const textRef = useRef<(() => string) | null>(null);
+  /** The terminal's text when copying started; null while the sheet is closed. */
+  const [copying, setCopying] = useState<string | null>(null);
   // Fit shrinks an 80+ column pty to the phone width; zoom keeps it readable and scrolls sideways.
   const [zoomed, setZoomed] = useState(() => readTerminalPref(browserStorage(), ZOOM_KEY) === '1');
   const toggleZoom = () => {
@@ -66,7 +76,8 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
 
   const send = () => {
     const text = line.trim();
-    if (!text) return;
+    // Offline, keep what was typed: the socket would drop it without a word.
+    if (!text || !connected) return;
     onSend(`${text}\r`);
     setLine('');
   };
@@ -85,12 +96,18 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
           <span style={{ ...TYPE.title, ...clamp1 }}>{title}</span>
           {subtitle && <span style={{ ...TYPE.meta, ...clamp1, color: COLORS.muted }}>{subtitle}</span>}
         </span>
+        <button
+          onClick={() => setCopying(textRef.current?.() ?? '')}
+          style={{ ...secondaryButton, ...TYPE.button, marginLeft: 'auto', minHeight: 36, padding: '0 10px', flexShrink: 0 }}
+        >
+          {t('mobile.copy')}
+        </button>
         {onRefresh && (
           <button
             onClick={() => { void onRefresh(); }}
             aria-label={t('mobile.terminalReattach')}
             title={t('mobile.terminalReattach')}
-            style={{ ...secondaryButton, ...TYPE.button, marginLeft: 'auto', minHeight: 36, padding: '0 10px', flexShrink: 0 }}
+            style={{ ...secondaryButton, ...TYPE.button, minHeight: 36, padding: '0 10px', flexShrink: 0 }}
           >
             ↻
           </button>
@@ -100,7 +117,7 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
           aria-pressed={zoomed}
           aria-label={t('mobile.terminalZoom')}
           style={{
-            ...secondaryButton, ...TYPE.button, marginLeft: onRefresh ? 0 : 'auto', minHeight: 36, padding: '0 10px', flexShrink: 0,
+            ...secondaryButton, ...TYPE.button, minHeight: 36, padding: '0 10px', flexShrink: 0,
             color: zoomed ? COLORS.accent : COLORS.text,
             borderColor: zoomed ? COLORS.accent : COLORS.border,
           }}
@@ -126,12 +143,15 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
       {/* No pull-to-refresh: a downward swipe here means "scroll back", and a
           refresh clears the output mid-read. Re-attach is the ↻ button. */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '8px 4px' }}>
-        {!hasOutput && (
+        {!connected && (
+          <p role="status" style={{ ...TYPE.meta, color: 'var(--accent-amber)', margin: '0 8px 8px' }}>{t('mobile.reconnecting')}</p>
+        )}
+        {connected && !hasOutput && !exited && (
           <p style={{ ...TYPE.meta, color: COLORS.muted, margin: '0 8px 8px' }}>{t('mobile.terminalAttaching')}</p>
         )}
-        <MobileXterm feed={feed} zoomed={zoomed} onFitRows={onFitRows} />
+        <MobileXterm feed={feed} zoomed={zoomed} onFitRows={onFitRows} textRef={textRef} />
         {exited && (
-          <p style={{ ...TYPE.meta, color: 'var(--accent-red)', margin: '12px 8px 0' }}>{t('mobile.terminalGone')}</p>
+          <p style={{ ...TYPE.meta, color: 'var(--accent-red)', margin: '12px 8px 0' }}>{endedNote ?? t('mobile.terminalGone')}</p>
         )}
       </div>
 
@@ -142,7 +162,8 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
               <button
                 key={key.label}
                 onClick={() => onKey(key.sequence)}
-                style={{ ...secondaryButton, ...TYPE.button, minHeight: 40, padding: '0 12px', whiteSpace: 'nowrap' }}
+                disabled={!connected}
+                style={{ ...secondaryButton, opacity: connected ? 1 : 0.5, ...TYPE.button, minHeight: 40, padding: '0 12px', whiteSpace: 'nowrap' }}
               >
                 {key.label}
               </button>
@@ -161,7 +182,8 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
             />
             <button
               onClick={send}
-              style={{ ...secondaryButton, minHeight: 48, background: COLORS.accent, color: 'var(--on-accent)', border: 'none', fontWeight: 600 }}
+              disabled={!connected}
+              style={{ ...secondaryButton, opacity: connected ? 1 : 0.5, minHeight: 48, background: COLORS.accent, color: 'var(--on-accent)', border: 'none', fontWeight: 600 }}
             >
               {t('mobile.terminalSend')}
             </button>
@@ -172,6 +194,7 @@ export function MobileTerminal({ title, subtitle, feed, hasOutput, canType, exit
           <span style={{ ...TYPE.meta, color: COLORS.muted }}>{t('mobile.terminalReadOnly')}</span>
         </div>
       )}
+      {copying !== null && <MobileCopySheet sessionId={sessionId} terminalText={copying} onClose={() => setCopying(null)} />}
     </div>
   );
 }
