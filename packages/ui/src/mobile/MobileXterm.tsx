@@ -14,11 +14,11 @@ import { bufferText } from './terminalText.ts';
  * redraw into appended blank lines and glues words together, so the phone runs
  * a real xterm instead.
  *
- * It renders at the pty's own grid (sent by the server as `terminal:size`)
- * rather than fitting a grid to the phone: resizing a shared pty would reflow
- * the desktop's view too. To keep the layout identical, the font shrinks until
- * the columns fit the width; below a readable floor it stops shrinking and the
- * pane scrolls sideways instead.
+ * It renders at the pty's own grid (sent by the server as `terminal:size`), and
+ * reports through `onFit` the grid that would fill this pane. The parent asks
+ * the server for that grid while this device is the one in use. When another
+ * device holds the size, the font shrinks until the columns fit the width;
+ * below a readable floor it stops and the pane scrolls sideways instead.
  */
 
 /** Smallest font worth rendering; narrower grids scroll horizontally. */
@@ -37,7 +37,23 @@ export function fitFontSize(available: number, cols: number, cellRatio: number, 
   return Math.min(max, Math.max(Math.min(min, max), size));
 }
 
-/** Fewest rows a phone-owned shell is given, however short the pane. */
+/** Fewest columns asked for: a phone shrinks its font to these rather than wrap Claude's layout tighter. */
+export const MIN_FIT_COLS = 60;
+
+/** Columns that fill `available` px at `fontSize`; null while the pane has no width. */
+export function colsThatFit(available: number, cellRatio: number, fontSize: number): number | null {
+  if (available <= 0 || cellRatio <= 0 || fontSize <= 0) return null;
+  return Math.max(MIN_FIT_COLS, Math.floor(available / (cellRatio * fontSize)));
+}
+
+export interface PaneFit {
+  cols: number;
+  rows: number;
+  /** Changes when the pane itself or its font setting does, not when the pty's grid does. */
+  frame: string;
+}
+
+/** Fewest rows asked for, however short the pane. */
 export const MIN_FIT_ROWS = 10;
 
 /** Rows of `cellHeight` px that fit in `available` px; null until the cell is measured. */
@@ -115,16 +131,15 @@ export interface MobileXtermProps {
   feed: TermFeed;
   /** Keep the font at a readable size and scroll sideways rather than shrink to fit. */
   zoomed?: boolean;
-  /**
-   * Rows the pane can show at the current font. Only a pty the phone owns may
-   * be resized to it — resizing a shared one would reflow the desktop too.
-   */
-  onFitRows?: (rows: number) => void;
+  /** The grid that fills this pane; called when it changes. */
+  onFit?: (fit: PaneFit) => void;
+  /** The user touched the pane. */
+  onUse?: () => void;
   /** Filled with a reader for the terminal's text while mounted. */
   textRef?: { current: (() => string) | null };
 }
 
-export function MobileXterm({ feed, zoomed = false, onFitRows, textRef }: MobileXtermProps) {
+export function MobileXterm({ feed, zoomed = false, onFit, onUse, textRef }: MobileXtermProps) {
   const settings = useSettings().terminal;
   const appTheme = useAppTheme();
   const theme = resolveTerminalTheme(settings.themeId, settings.colorOverrides, appTheme);
@@ -139,9 +154,9 @@ export function MobileXterm({ feed, zoomed = false, onFitRows, textRef }: Mobile
   const fontRef = useRef({ family: fontFamily, max: settings.fontSize, min: minFont });
   fontRef.current = { family: fontFamily, max: settings.fontSize, min: minFont };
 
-  const onFitRowsRef = useRef(onFitRows);
-  onFitRowsRef.current = onFitRows;
-  const fitRowsRef = useRef<number | null>(null);
+  const onFitRef = useRef(onFit);
+  onFitRef.current = onFit;
+  const fitRef = useRef<PaneFit | null>(null);
   const cellHeightRef = useRef(0);
 
   // The pane follows the prompt until a swipe moves it off the bottom.
@@ -154,18 +169,29 @@ export function MobileXterm({ feed, zoomed = false, onFitRows, textRef }: Mobile
     if (!term || !wrap) return;
     const { cols, rows } = gridRef.current;
     const { family, max, min } = fontRef.current;
-    const size = fitFontSize(wrap.clientWidth, cols, measureCellRatio(family), max, min);
+    const ratio = measureCellRatio(family);
+    const size = fitFontSize(wrap.clientWidth, cols, ratio, max, min);
     if (term.options.fontSize !== size) term.options.fontSize = size;
     if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
     if (!host) return;
     const height = host.getBoundingClientRect().height;
     cellHeightRef.current = term.rows > 0 ? height / term.rows : 0;
     if (stickBottomRef.current) wrap.scrollTop = wrap.scrollHeight - wrap.clientHeight;
-    const fit = rowsThatFit(wrap.clientHeight, cellHeightRef.current);
-    if (fit !== null && fit !== fitRowsRef.current) {
-      fitRowsRef.current = fit;
-      onFitRowsRef.current?.(fit);
-    }
+    // offset, not client, sizes: another device's wide grid brings a horizontal
+    // scrollbar, which must not read as this pane having changed.
+    const paneWidth = wrap.offsetWidth;
+    const paneHeight = wrap.offsetHeight;
+    const fitCols = colsThatFit(paneWidth, ratio, max);
+    if (fitCols === null) return;
+    // The cell was measured at the current font; the fitted grid may use another.
+    const fitSize = fitFontSize(paneWidth, fitCols, ratio, max, min);
+    const fitRows = rowsThatFit(paneHeight, cellHeightRef.current * (fitSize / size));
+    if (fitRows === null) return;
+    const frame = `${paneWidth}x${paneHeight}@${max}`;
+    const last = fitRef.current;
+    if (last && last.cols === fitCols && last.rows === fitRows && last.frame === frame) return;
+    fitRef.current = { cols: fitCols, rows: fitRows, frame };
+    onFitRef.current?.(fitRef.current);
   };
 
   // xterm 6 registers no touch handling of its own, so every vertical swipe
@@ -199,6 +225,7 @@ export function MobileXterm({ feed, zoomed = false, onFitRows, textRef }: Mobile
 
   const onTouchStart = (e: React.TouchEvent) => {
     stopFling();
+    onUse?.();
     const y = e.touches[0]?.clientY;
     swipeRef.current = y === undefined ? null : { y, t: performance.now(), carry: 0, speed: 0 };
   };

@@ -321,6 +321,9 @@ function getModeStyle(
   }
 }
 
+/** A `terminal:size` this soon after sending one is this window's own. */
+const RESIZE_ECHO_MS = 1000;
+
 const POPUP_OFFSET_KEY = 'open-alive:terminal-popup-offset-x';
 
 /**
@@ -491,7 +494,14 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
   const onSwitchAccountRef = useRef(onSwitchAccount);
   onSwitchAccountRef.current = onSwitchAccount;
   onInputRef.current = onInput;
-  onResizeRef.current = onResize;
+  // One pty has one size and the device in use decides it, so a tablet may have
+  // resized a tab shown here: `ptySizeRef` is the size the server last reported.
+  const ptySizeRef = useRef(new Map<string, { cols: number; rows: number }>());
+  const resizeSentAtRef = useRef(new Map<string, number>());
+  onResizeRef.current = (tabId, cols, rows) => {
+    resizeSentAtRef.current.set(tabId, Date.now());
+    onResize?.(tabId, cols, rows);
+  };
   onCloseRef.current = onClose;
   onSshSessionsChangeRef.current = onSshSessionsChange;
   onChatClaudeSessionsChangeRef.current = onChatClaudeSessionsChange;
@@ -698,6 +708,42 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
     });
     return true;
   }, []);
+
+  /** Take the tab's size back for this window if another device changed it. */
+  const reclaimSize = useCallback((tabId: string) => {
+    const entry = termsRef.current.get(tabId);
+    const pty = ptySizeRef.current.get(tabId);
+    if (!entry || !pty) return;
+    entry.fit.fit();
+    const { cols, rows } = entry.term;
+    if (pty.cols === cols && pty.rows === rows) return;
+    ptySizeRef.current.set(tabId, { cols, rows });
+    onResizeRef.current?.(tabId, cols, rows);
+  }, []);
+
+  // Using a terminal here (clicking it, typing, coming back to the window) makes
+  // this the device in use. Not `term.onData`: xterm also emits its own replies
+  // to queries there, which would take the size while someone types elsewhere.
+  useEffect(() => {
+    const onUse = (event: Event) => {
+      for (const [tabId, container] of containersRef.current) {
+        if (event.target instanceof Node && container.contains(event.target)) reclaimSize(tabId);
+      }
+    };
+    const onFocus = () => {
+      if (!surfaceVisibleRef.current) return;
+      if (!spreadActiveRef.current) return reclaimSize(activeTabIdRef.current);
+      for (const tabId of termsRef.current.keys()) reclaimSize(tabId);
+    };
+    document.addEventListener('pointerdown', onUse, true);
+    document.addEventListener('keydown', onUse, true);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('pointerdown', onUse, true);
+      document.removeEventListener('keydown', onUse, true);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [reclaimSize]);
 
   // Create a new tab: allocate xterm, mount to container, call onSpawn
   const createTab = useCallback(
@@ -1065,6 +1111,8 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
       termsRef.current.delete(tabId);
     }
     const container = containersRef.current.get(tabId);
+    ptySizeRef.current.delete(tabId);
+    resizeSentAtRef.current.delete(tabId);
     if (container) {
       container.remove();
       containersRef.current.delete(tabId);
@@ -1137,10 +1185,11 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
     if (entry) {
       requestAnimationFrame(() => {
         entry.fit.fit();
+        if (surfaceVisibleRef.current) reclaimSize(activeTabId);
         entry.term.focus();
       });
     }
-  }, [activeTabId, spreadActive]);
+  }, [activeTabId, spreadActive, reclaimSize]);
 
   // Live-apply user settings to all open terminal tabs. xterm v6 lets us mutate most
   // options on the fly via `term.options.*`; container padding is plain CSS. After
@@ -1360,6 +1409,13 @@ export function ChatOverlay({ open, onToggle, onSpawn, onInput, onResize, onClos
           ),
         );
         markTabActivity(msg.tabId);
+      } else if (msg.type === 'terminal:size') {
+        ptySizeRef.current.set(msg.tabId, { cols: msg.cols, rows: msg.rows });
+        // Another device's size: lay out on it so its redraws are not garbled. The
+        // echo of a resize sent from here may already be behind the window, so skip it.
+        const echo = Date.now() - (resizeSentAtRef.current.get(msg.tabId) ?? 0) < RESIZE_ECHO_MS;
+        const term = termsRef.current.get(msg.tabId)?.term;
+        if (term && !echo && (term.cols !== msg.cols || term.rows !== msg.rows)) term.resize(msg.cols, msg.rows);
       } else if (msg.type === 'terminal:account') {
         setTabs((prev) =>
           prev.map((tb) => (tb.id === msg.tabId && tb.claudeAccount !== msg.account ? { ...tb, claudeAccount: msg.account } : tb)),

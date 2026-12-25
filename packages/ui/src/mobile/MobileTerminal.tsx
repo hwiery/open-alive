@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { browserStorage, readTerminalPref, saveTerminalPref } from '../state/terminalDock.ts';
 import { useTranslation } from 'react-i18next';
 import { COLORS, screen, topBar, secondaryButton, input, TYPE, clamp1 } from './styles.ts';
-import { MobileXterm } from './MobileXterm.tsx';
+import { MobileXterm, type PaneFit } from './MobileXterm.tsx';
 import { MobileCopySheet } from './MobileCopySheet.tsx';
 import type { TermFeed } from './termFeed.ts';
 
@@ -28,8 +28,9 @@ export interface MobileTerminalProps {
   onKey: (sequence: string) => void;
   /** Re-attach and replay the scrollback — the only refresh a live pty has. */
   onRefresh?: () => void | Promise<void>;
-  /** Rows the pane can show; passed only for a pty the phone owns (see MobileXterm). */
-  onFitRows?: (rows: number) => void;
+  /** The grid that fills the pane, and that the user touched it (see MobileXterm). */
+  onFit?: (fit: PaneFit) => void;
+  onUse?: () => void;
   /** End the session on the PC (asks first). Absent when this device may not, or nothing runs. */
   onEnd?: () => void;
 }
@@ -60,7 +61,7 @@ const ZOOM_KEY = 'open-alive:mobile-terminal-zoom';
  * into a character-level emulator with a soft keyboard is worse than useless —
  * "read what it said, answer the prompt, press Ctrl-C" is what a phone is for.
  */
-export function MobileTerminal({ title, subtitle, sessionId = null, feed, hasOutput, canType, exited, endedNote, connected = true, onBack, onSend, onKey, onRefresh, onFitRows, onEnd }: MobileTerminalProps) {
+export function MobileTerminal({ title, subtitle, sessionId = null, feed, hasOutput, canType, exited, endedNote, connected = true, onBack, onSend, onKey, onRefresh, onFit, onUse, onEnd }: MobileTerminalProps) {
   const { t } = useTranslation();
   const [line, setLine] = useState('');
   const textRef = useRef<(() => string) | null>(null);
@@ -149,7 +150,7 @@ export function MobileTerminal({ title, subtitle, sessionId = null, feed, hasOut
         {connected && !hasOutput && !exited && (
           <p style={{ ...TYPE.meta, color: COLORS.muted, margin: '0 8px 8px' }}>{t('mobile.terminalAttaching')}</p>
         )}
-        <MobileXterm feed={feed} zoomed={zoomed} onFitRows={onFitRows} textRef={textRef} />
+        <MobileXterm feed={feed} zoomed={zoomed} onFit={onFit} onUse={onUse} textRef={textRef} />
         {exited && (
           <p style={{ ...TYPE.meta, color: 'var(--accent-red)', margin: '12px 8px 0' }}>{endedNote ?? t('mobile.terminalGone')}</p>
         )}
