@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { READABLE_FONT_PX, MIN_FONT_PX, fitFontSize, rowsThatFit, planSwipe } from '../MobileXterm.tsx';
+import { colsThatFit, MIN_FIT_COLS, READABLE_FONT_PX, MIN_FONT_PX, fitFontSize, rowsThatFit, planSwipe } from '../MobileXterm.tsx';
 import { useVisualViewport } from '../useVisualViewport.ts';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -38,6 +38,15 @@ describe('useVisualViewport', () => {
     vi.stubGlobal('visualViewport', undefined);
     const { result } = renderHook(() => useVisualViewport());
     expect(result.current).toBeNull();
+  });
+});
+
+describe('colsThatFit', () => {
+  it('fills a tablet at the set font size and keeps a phone at the narrowest grid', () => {
+    expect(colsThatFit(834, 0.6, 13)).toBe(106);
+    expect(colsThatFit(1194, 0.6, 13)).toBe(153);
+    expect(colsThatFit(390, 0.6, 13)).toBe(MIN_FIT_COLS);
+    expect(colsThatFit(0, 0.6, 13)).toBeNull();
   });
 });
 

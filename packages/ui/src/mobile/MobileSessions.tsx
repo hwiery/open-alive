@@ -3,6 +3,7 @@ import type { ClaudeAccountsUsage, WSClientMessage, WSServerMessage } from '@ope
 import type { RawMessageSubscribe } from '../App.tsx';
 import { MobileSessionList, type MobileSession } from './MobileSessionList.tsx';
 import { MobileTerminal } from './MobileTerminal.tsx';
+import { MIN_FIT_COLS, type PaneFit } from './MobileXterm.tsx';
 import { MobileSpawnPicker, type MobileSpawnRequest } from './MobileSpawnPicker.tsx';
 import { phoneSpawnMessage } from './phoneSpawn.ts';
 import { useLocalModel } from '../hooks/useLaunchOptions.ts';
@@ -31,8 +32,8 @@ const ENDED_NOTE: Record<Ended, string> = {
   dormant: 'mobile.terminalDormant',
   failed: 'mobile.terminalLookupFailed',
 };
-/** Columns for a shell the phone starts: a phone reading 80-column output is a wall of broken lines. */
-const PHONE_COLS = 60;
+/** Settle time before a new pane size is sent to the pty. */
+const CLAIM_DELAY_MS = 200;
 
 export interface MobileSessionsProps {
   subscribeRaw: RawMessageSubscribe;
@@ -125,11 +126,20 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
   // so the tab and feed must be current the moment the message goes out.
   const attachedTabRef = useRef<string | null>(null);
   const setAttachedTab = useCallback((tabId: string | null) => {
+    if (tabId !== attachedTabRef.current) {
+      gridRef.current = null;
+      claimedFrameRef.current = null;
+    }
     attachedTabRef.current = tabId;
     setAttachedTabState(tabId);
   }, []);
-  // The shell this phone spawned (and so may resize), with the rows last sent for it.
-  const ownedTabRef = useRef<{ tabId: string; rows: number } | null>(null);
+  // One pty has one size, so the device in use decides it: the grid that fills
+  // this pane, the pty's current grid, and the pane it was last claimed for.
+  const fitRef = useRef<PaneFit | null>(null);
+  const gridRef = useRef<{ cols: number; rows: number } | null>(null);
+  const claimedFrameRef = useRef<string | null>(null);
+  const claimTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(claimTimer.current), []);
   // A fresh feed per opened terminal: the xterm resets when it changes.
   const [feed, setFeed] = useState<TermFeed>(() => createTermFeed());
   const feedRef = useRef(feed);
@@ -193,6 +203,37 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
     return () => clearInterval(timer);
   }, [reload]);
 
+  const mayResize = terminalLevel === 'input' || terminalLevel === 'shell';
+
+  /**
+   * Give the pty this pane's grid. Called for what the user does here (opening,
+   * rotating, touching, typing), never because another device changed the size:
+   * two screens showing one session would otherwise resize it back and forth.
+   */
+  const claimSize = useCallback(() => {
+    clearTimeout(claimTimer.current);
+    const tabId = attachedTabRef.current;
+    const fit = fitRef.current;
+    const grid = gridRef.current;
+    if (!mayResize || !tabId || !fit || !grid) return;
+    claimedFrameRef.current = fit.frame;
+    if (grid.cols === fit.cols && grid.rows === fit.rows) return;
+    gridRef.current = { cols: fit.cols, rows: fit.rows };
+    send({ type: 'terminal:resize', tabId, cols: fit.cols, rows: fit.rows });
+  }, [mayResize, send]);
+
+  // A rotation or the keyboard sliding in reports many sizes; send the last.
+  const scheduleClaim = useCallback(() => {
+    clearTimeout(claimTimer.current);
+    claimTimer.current = setTimeout(claimSize, CLAIM_DELAY_MS);
+  }, [claimSize]);
+
+  const onFit = useCallback((fit: PaneFit) => {
+    fitRef.current = fit;
+    const holdsSize = gridRef.current?.cols === fit.cols;
+    if (fit.frame !== claimedFrameRef.current || holdsSize) scheduleClaim();
+  }, [scheduleClaim]);
+
   // Terminal frames ride the shared socket; only this tab's are ours.
   useEffect(() => {
     return subscribeRaw((msg: WSServerMessage) => {
@@ -207,7 +248,10 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
         feedRef.current.push({ kind: 'data', data: msg.data });
         if (msg.data) setHasOutput(true);
       } else if (msg.type === 'terminal:size' && msg.tabId === tabId) {
+        const first = gridRef.current === null;
+        gridRef.current = { cols: msg.cols, rows: msg.rows };
         feedRef.current.push({ kind: 'size', cols: msg.cols, rows: msg.rows });
+        if (first) scheduleClaim();
       } else if ((msg.type === 'terminal:exited' || msg.type === 'terminal:closed') && msg.tabId === tabId) {
         setEnded('exited');
       } else if (msg.type === 'terminal:dormant' && msg.tabId === tabId) {
@@ -216,7 +260,7 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
         setEnded('exited');
       }
     });
-  }, [subscribeRaw]);
+  }, [subscribeRaw, scheduleClaim]);
 
   /** Open a session straight into its pty; a session Alive never spawned has none. */
   const openSession = useCallback(async (session: MobileSession) => {
@@ -262,13 +306,11 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
    * Start a terminal from the phone, the way the PC dialog does: Claude with a
    * fresh session id (so the PC links the tab to its session), Codex (cloud or
    * the server's local model), or a plain shell.
-   * Sized 60 columns rather than inherited: the pty wraps to the columns it is
-   * told about, and a phone reading 80-column output is a wall of broken lines.
+   * Starts at the narrowest grid; the pane asks for its own once it is measured.
    */
   const spawn = useCallback(({ cwd, mode, skipPermissions, claudeAccount }: MobileSpawnRequest) => {
     openSeq.current += 1;
     const tabId = `phone-${uuid()}`;
-    ownedTabRef.current = { tabId, rows: 24 };
     setPicking(false);
     clearOutput();
     setEnded(null);
@@ -278,24 +320,21 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
     setOpen({ sessionId: tabId, providerSessionId: mode === 'claude' ? claudeId : '', displayName: name, state: 'running', cwd, lastActivityAt: Date.now(), needsApproval: false });
     setAttachedTab(tabId);
     send(phoneSpawnMessage({ tabId, cwd, mode, skipPermissions, sessionId: claudeId, ...(claudeAccount ? { claudeAccount } : {}) }));
-    send({ type: 'terminal:resize', tabId, cols: PHONE_COLS, rows: 24 });
+    send({ type: 'terminal:resize', tabId, cols: MIN_FIT_COLS, rows: 24 });
   }, [send, clearOutput, setAttachedTab]);
 
-  // Fill the pane: a shell the phone started may take the phone's height in rows.
-  const fitOwnedRows = useCallback((rows: number) => {
-    const owned = ownedTabRef.current;
-    if (!owned || owned.tabId !== attachedTab || owned.rows === rows) return;
-    ownedTabRef.current = { tabId: owned.tabId, rows };
-    send({ type: 'terminal:resize', tabId: owned.tabId, cols: PHONE_COLS, rows });
-  }, [attachedTab, send]);
-
   const close = () => { openSeq.current += 1; clearTimeout(retryTimer.current); setOpen(null); setAttachedTab(null); clearOutput(); };
+
+  const type = (data: string) => {
+    if (!attachedTab) return;
+    claimSize();
+    send({ type: 'terminal:input', tabId: attachedTab, data });
+  };
 
   /** Stop the session's Claude on the PC; the server tells every screen to drop the tab. */
   const endSession = () => {
     if (!attachedTab) return;
     send({ type: 'terminal:close', tabId: attachedTab });
-    if (ownedTabRef.current?.tabId === attachedTab) ownedTabRef.current = null;
     close();
     void reload();
   };
@@ -314,15 +353,16 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
         endedNote={ended ? t(ENDED_NOTE[ended]) : undefined}
         connected={connected}
         onBack={close}
-        onSend={(data) => attachedTab && send({ type: 'terminal:input', tabId: attachedTab, data })}
-        onKey={(sequence) => attachedTab && send({ type: 'terminal:input', tabId: attachedTab, data: sequence })}
+        onSend={type}
+        onKey={type}
         onRefresh={() => {
           if (!attachedTab) return openSession(open);
           clearOutput();
           setEnded(null);
           send({ type: 'terminal:attach', tabId: attachedTab });
         }}
-        onFitRows={ownedTabRef.current?.tabId === attachedTab ? fitOwnedRows : undefined}
+        onFit={onFit}
+        onUse={claimSize}
         // Closing is `shell`-level on the server too (remoteTerminal.ts).
         onEnd={attachedTab && !ended && connected && terminalLevel === 'shell' ? endSession : undefined}
       />

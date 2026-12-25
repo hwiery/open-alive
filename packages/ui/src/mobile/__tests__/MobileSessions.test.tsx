@@ -4,9 +4,15 @@ import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/re
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { WSClientMessage, WSServerMessage } from '@open-alive/core';
 import type { RawMessageSubscribe } from '../../App.tsx';
+import type { PaneFit } from '../MobileXterm.tsx';
 import { MobileSessions } from '../MobileSessions.tsx';
 
-vi.mock('../MobileXterm.tsx', () => ({ MobileXterm: () => null }));
+// jsdom lays nothing out; the stub hands the pane's callbacks to the test.
+const pane = vi.hoisted(() => ({ props: {} as { onFit?: (fit: PaneFit) => void; onUse?: () => void } }));
+vi.mock('../MobileXterm.tsx', () => ({
+  MIN_FIT_COLS: 60,
+  MobileXterm: (props: typeof pane.props) => { pane.props = props; return null; },
+}));
 
 afterEach(() => {
   cleanup();
@@ -106,5 +112,58 @@ describe('MobileSessions across a dropped connection', () => {
     fireEvent.click(await screen.findByText('Fix login'));
     expect(await screen.findByText(/open-alive 밖|outside open-alive/)).toBeInTheDocument();
     expect(screen.queryByText(/이 터미널은 종료|This terminal has exited/)).not.toBeInTheDocument();
+  });
+});
+
+describe('MobileSessions terminal size', () => {
+  const FIT = { cols: 106, rows: 50, frame: '834x900@13' };
+
+  async function openTerminal(terminalLevel: 'watch' | 'shell') {
+    stubFetch(() => ({ available: true, live: true, tabId: 'tab-1' }));
+    let emit: (msg: WSServerMessage) => void = () => {};
+    const send = vi.fn();
+    const subscribe: RawMessageSubscribe = (h) => { emit = h; return () => {}; };
+    render(<MobileSessions subscribeRaw={subscribe} connected send={send} terminalLevel={terminalLevel} projects={[]} />);
+    fireEvent.click(await screen.findByText('Fix login'));
+    await waitFor(() => expect(send).toHaveBeenCalledWith({ type: 'terminal:attach', tabId: 'tab-1' }));
+    const size = (cols: number, rows: number) => emit({ type: 'terminal:size', tabId: 'tab-1', cols, rows });
+    const resizes = () => send.mock.calls.map(([m]) => m as WSClientMessage).filter((m) => m.type === 'terminal:resize');
+    return { size, resizes };
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+  it('sizes the pty to the pane on open and on rotation', async () => {
+    const { size, resizes } = await openTerminal('shell');
+    size(80, 24);
+    pane.props.onFit!(FIT);
+    await settle();
+    expect(resizes()).toEqual([{ type: 'terminal:resize', tabId: 'tab-1', cols: 106, rows: 50 }]);
+    pane.props.onFit!({ cols: 153, rows: 30, frame: '1194x540@13' });
+    await settle();
+    expect(resizes().at(-1)).toMatchObject({ cols: 153, rows: 30 });
+  });
+
+  it('leaves a size another device took until this one is used again', async () => {
+    const { size, resizes } = await openTerminal('shell');
+    size(80, 24);
+    pane.props.onFit!(FIT);
+    await settle();
+    size(60, 40);
+    pane.props.onFit!({ ...FIT, rows: 49 }); // re-measured at the other grid's font
+    await settle();
+    expect(resizes()).toHaveLength(1);
+    pane.props.onUse!();
+    expect(resizes()).toHaveLength(2);
+    pane.props.onUse!();
+    expect(resizes()).toHaveLength(2);
+  });
+
+  it('never resizes from a watch-only device', async () => {
+    const { size, resizes } = await openTerminal('watch');
+    size(80, 24);
+    pane.props.onFit!(FIT);
+    pane.props.onUse!();
+    await settle();
+    expect(resizes()).toEqual([]);
   });
 });
