@@ -119,14 +119,24 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
   // Why the last fetch failed; the list keeps its last good rows meanwhile.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [open, setOpen] = useState<MobileSession | null>(null);
-  const [attachedTab, setAttachedTab] = useState<string | null>(null);
+  const [attachedTab, setAttachedTabState] = useState<string | null>(null);
+  // Read by the socket handler. The server can answer `terminal:attach` before
+  // React has re-rendered, and an idle session sends its screen only that once,
+  // so the tab and feed must be current the moment the message goes out.
+  const attachedTabRef = useRef<string | null>(null);
+  const setAttachedTab = useCallback((tabId: string | null) => {
+    attachedTabRef.current = tabId;
+    setAttachedTabState(tabId);
+  }, []);
   // The shell this phone spawned (and so may resize), with the rows last sent for it.
   const ownedTabRef = useRef<{ tabId: string; rows: number } | null>(null);
   // A fresh feed per opened terminal: the xterm resets when it changes.
   const [feed, setFeed] = useState<TermFeed>(() => createTermFeed());
+  const feedRef = useRef(feed);
   const [hasOutput, setHasOutput] = useState(false);
   const clearOutput = useCallback(() => {
-    setFeed(createTermFeed());
+    feedRef.current = createTermFeed();
+    setFeed(feedRef.current);
     setHasOutput(false);
   }, []);
   const [ended, setEnded] = useState<Ended | null>(null);
@@ -185,27 +195,28 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
 
   // Terminal frames ride the shared socket; only this tab's are ours.
   useEffect(() => {
-    if (!attachedTab) return;
     return subscribeRaw((msg: WSServerMessage) => {
-      if (msg.type === 'terminal:output' && msg.tabId === attachedTab) {
-        feed.push({ kind: 'data', data: msg.data });
+      const tabId = attachedTabRef.current;
+      if (!tabId) return;
+      if (msg.type === 'terminal:output' && msg.tabId === tabId) {
+        feedRef.current.push({ kind: 'data', data: msg.data });
         setHasOutput(true);
-      } else if (msg.type === 'terminal:restore' && msg.tabId === attachedTab) {
+      } else if (msg.type === 'terminal:restore' && msg.tabId === tabId) {
         // A replay is the whole scrollback: start from a clean screen.
-        feed.push({ kind: 'reset' });
-        feed.push({ kind: 'data', data: msg.data });
+        feedRef.current.push({ kind: 'reset' });
+        feedRef.current.push({ kind: 'data', data: msg.data });
         if (msg.data) setHasOutput(true);
-      } else if (msg.type === 'terminal:size' && msg.tabId === attachedTab) {
-        feed.push({ kind: 'size', cols: msg.cols, rows: msg.rows });
-      } else if ((msg.type === 'terminal:exited' || msg.type === 'terminal:closed') && msg.tabId === attachedTab) {
+      } else if (msg.type === 'terminal:size' && msg.tabId === tabId) {
+        feedRef.current.push({ kind: 'size', cols: msg.cols, rows: msg.rows });
+      } else if ((msg.type === 'terminal:exited' || msg.type === 'terminal:closed') && msg.tabId === tabId) {
         setEnded('exited');
-      } else if (msg.type === 'terminal:dormant' && msg.tabId === attachedTab) {
+      } else if (msg.type === 'terminal:dormant' && msg.tabId === tabId) {
         setEnded('dormant');
-      } else if (msg.type === 'terminal:missing' && msg.tabId === attachedTab) {
+      } else if (msg.type === 'terminal:missing' && msg.tabId === tabId) {
         setEnded('exited');
       }
     });
-  }, [attachedTab, subscribeRaw, feed]);
+  }, [subscribeRaw]);
 
   /** Open a session straight into its pty; a session Alive never spawned has none. */
   const openSession = useCallback(async (session: MobileSession) => {
@@ -232,7 +243,7 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
       if (seq !== openSeq.current) return;
       retryTimer.current = setTimeout(() => void openSession(session), LOOKUP_RETRY_MS);
     }
-  }, [send, clearOutput]);
+  }, [send, clearOutput, setAttachedTab]);
 
   // The server forgets a dropped socket's subscriptions, so a new connection
   // gets no terminal output until it attaches again.
@@ -268,7 +279,7 @@ export function MobileSessions({ subscribeRaw, connected = true, send, terminalL
     setAttachedTab(tabId);
     send(phoneSpawnMessage({ tabId, cwd, mode, skipPermissions, sessionId: claudeId, ...(claudeAccount ? { claudeAccount } : {}) }));
     send({ type: 'terminal:resize', tabId, cols: PHONE_COLS, rows: 24 });
-  }, [send, clearOutput]);
+  }, [send, clearOutput, setAttachedTab]);
 
   // Fill the pane: a shell the phone started may take the phone's height in rows.
   const fitOwnedRows = useCallback((rows: number) => {
