@@ -2,6 +2,8 @@ import '@testing-library/jest-dom/vitest';
 import '@open-alive/i18n';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { WSClientMessage, WSServerMessage } from '@open-alive/core';
+import type { RawMessageSubscribe } from '../../App.tsx';
 import { MobileSessions } from '../MobileSessions.tsx';
 
 vi.mock('../MobileXterm.tsx', () => ({ MobileXterm: () => null }));
@@ -46,6 +48,27 @@ describe('MobileSessions across a dropped connection', () => {
     expect(send).not.toHaveBeenCalled();
     rerender(view(true, send));
     expect(send.mock.calls).toEqual([[attach]]);
+  });
+
+  it('shows a screen the server replays before the next render', async () => {
+    stubFetch(() => ({ available: true, live: true, tabId: 'tab-1' }));
+    const handlers = new Set<(msg: WSServerMessage) => void>();
+    const send = vi.fn((msg: WSClientMessage) => {
+      if (msg.type !== 'terminal:attach') return;
+      for (const h of handlers) h({ type: 'terminal:restore', tabId: msg.tabId, data: 'hello' });
+    });
+    const subscribe: RawMessageSubscribe = (h) => {
+      handlers.add(h);
+      return () => { handlers.delete(h); };
+    };
+    render(<MobileSessions subscribeRaw={subscribe} connected send={send} terminalLevel="shell" projects={[]} />);
+    fireEvent.click(await screen.findByText('Fix login'));
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText(/연결 중|Attaching/)).not.toBeInTheDocument());
+    // Refresh asks for the same replay again, into a new feed.
+    fireEvent.click(screen.getByRole('button', { name: /다시 연결|Reattach/ }));
+    expect(send).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.queryByText(/연결 중|Attaching/)).not.toBeInTheDocument());
   });
 
   it('keeps typed text while offline instead of dropping it', async () => {
